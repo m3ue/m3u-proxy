@@ -71,9 +71,12 @@ jobs:
       - name: Install pip-audit
         run: pip install pip-audit
 
-      - name: Security audit
-        run: pip-audit -r requirements.txt --skip-editable || true
-        continue-on-error: true
+      # Fails the job on any finding, and the publish workflows call this file
+      # and wait for it, so a vulnerability published between pushing and
+      # building still stops the release. The script holds the reviewed
+      # exceptions and is what developers run locally before pushing.
+      - name: Audit dependencies
+        run: ./tools/security-scan.sh
 
   test:
     name: Tests

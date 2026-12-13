@@ -1,6 +1,7 @@
 from fastapi import FastAPI, HTTPException, Query, Response, Request, Depends, Header
 from fastapi.responses import HTMLResponse, FileResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
+from starlette.types import ASGIApp, Receive, Scope, Send
 from contextlib import asynccontextmanager
 import asyncio
 import json
@@ -14,9 +15,10 @@ from pydantic import BaseModel, field_validator
 from datetime import datetime, timezone
 import os
 import platform
+
 import httpx
 
-from stream_manager import StreamManager, DashProcessor
+from stream_manager import StreamManager, DashProcessor, build_source_headers
 from events import EventManager
 from models import StreamEvent, EventType, WebhookConfig
 from config import settings, VERSION
@@ -490,12 +492,29 @@ async def lifespan(app: FastAPI):
     await event_manager.stop()
 
 
+class RootPathMiddleware:
+    """Set the ASGI root_path so routes match with or without the prefix.
+
+    Replaces FastAPI's deprecated root_path parameter. uvicorn's root_path is
+    not equivalent: it prepends the prefix to every request path, so a reverse
+    proxy that forwards /m3u-proxy/... without stripping the prefix gets a 404.
+    """
+
+    def __init__(self, app: ASGIApp, root_path: str) -> None:
+        self.app = app
+        self.root_path = root_path
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if self.root_path:
+            scope["root_path"] = self.root_path
+        await self.app(scope, receive, send)
+
+
 app = FastAPI(
     title="m3u proxy",
     version=VERSION,
     description="Advanced IPTV streaming proxy with client management, stats, and failover support",
     lifespan=lifespan,
-    root_path=settings.ROOT_PATH if hasattr(settings, "ROOT_PATH") else "",
     docs_url=None,  # We'll create a minimal custom docs with logo/favicon
     # docs_url=settings.DOCS_URL if hasattr(settings, 'DOCS_URL') else "/docs",
     redoc_url=settings.REDOC_URL if hasattr(settings, "REDOC_URL") else "/redoc",
@@ -538,6 +557,7 @@ app.add_middleware(
     allow_headers=["*"],  # Allow all headers
     expose_headers=["*"],  # Expose all headers to the client
 )
+app.add_middleware(RootPathMiddleware, root_path=settings.ROOT_PATH)
 
 
 # Minimal custom Swagger UI with logo and favicon
@@ -549,9 +569,9 @@ async def custom_swagger_ui_html():
 <html>
 <head>
     <title>{app.title}</title>
-    <link rel="icon" type="image/svg+xml" href="{app.root_path}/static/favicon.svg">
-    <link rel="icon" type="image/png" href="{app.root_path}/static/favicon.png">
-    <link rel="shortcut icon" href="{app.root_path}/static/favicon.ico">
+    <link rel="icon" type="image/svg+xml" href="{settings.ROOT_PATH}/static/favicon.svg">
+    <link rel="icon" type="image/png" href="{settings.ROOT_PATH}/static/favicon.png">
+    <link rel="shortcut icon" href="{settings.ROOT_PATH}/static/favicon.ico">
     <link rel="stylesheet" type="text/css" href="https://cdn.jsdelivr.net/npm/swagger-ui-dist@5/swagger-ui.css">
     <style>
         .topbar {{ display: none; }}
@@ -564,7 +584,7 @@ async def custom_swagger_ui_html():
     <script src="https://cdn.jsdelivr.net/npm/swagger-ui-dist@5/swagger-ui-bundle.js"></script>
     <script>
     const ui = SwaggerUIBundle({{
-        url: '{app.root_path}{app.openapi_url}',
+        url: '{settings.ROOT_PATH}{app.openapi_url}',
         dom_id: '#swagger-ui',
         deepLinking: true,
         showExtensions: true,
@@ -578,7 +598,7 @@ async def custom_swagger_ui_html():
             const title = document.querySelector('.info .title');
             if (title && !document.querySelector('.custom-logo')) {{
                 const logo = document.createElement('img');
-                logo.src = '{app.root_path}/static/logo.svg';
+                logo.src = '{settings.ROOT_PATH}/static/logo.svg';
                 logo.alt = '{app.title}';
                 logo.className = 'custom-logo';
                 title.insertBefore(logo, title.firstChild);
@@ -2001,16 +2021,11 @@ async def head_direct_stream(
 
         # For HEAD requests, we need to make a HEAD request to the origin server
         # to get metadata like Content-Length for MP4 files
-        headers = httpx.Headers(
-            {
-                "User-Agent": stream_info.user_agent or "Mozilla/5.0 (compatible)",
-                "Accept": "*/*",
-            }
-        )
-        headers.update(stream_info.headers)
+        headers = build_source_headers(stream_info, stream_url)
 
-        # If this is a range request, add the Range header
-        if range_header:
+        # If this is a range request, add the Range header. Like GET, never send
+        # one for live continuous streams.
+        if range_header and not stream_info.is_live_continuous:
             headers["Range"] = range_header
             logger.info(
                 f"HEAD range request for stream {stream_id}: {stream_url}, Range: {range_header}"
@@ -2022,6 +2037,8 @@ async def head_direct_stream(
             async with stream_manager.http_client.stream(
                 "HEAD", stream_url, headers=headers, follow_redirects=True
             ) as response:
+                response.raise_for_status()
+
                 # Build response headers based on origin server response
                 response_headers = {
                     "Content-Type": content_type,
@@ -2035,33 +2052,75 @@ async def head_direct_stream(
                     "Access-Control-Expose-Headers": "*",
                 }
 
-                # Keep the metadata-only compatibility response for sources without HEAD.
-                head_unsupported = response.status_code in (405, 501)
-                status_code = 200 if head_unsupported else response.status_code
-                if not head_unsupported:
-                    for name in (
-                        "Content-Type",
-                        "Accept-Ranges",
-                        "Content-Length",
-                        "Content-Range",
-                        "Last-Modified",
-                    ):
-                        if name in response.headers:
-                            response_headers[name] = response.headers[name]
+                # Determine status code
+                status_code = 200
+                if range_header and response.status_code == 206:
+                    status_code = 206
+                    # Forward range-related headers
+                    if "content-range" in response.headers:
+                        response_headers["Content-Range"] = response.headers[
+                            "content-range"
+                        ]
+
+                # Forward important headers from origin
+                if "content-length" in response.headers:
+                    response_headers["Content-Length"] = response.headers[
+                        "content-length"
+                    ]
+                    logger.info(
+                        f"Content-Length for {stream_id}: {response.headers['content-length']}"
+                    )
+
+                if "last-modified" in response.headers:
+                    response_headers["Last-Modified"] = response.headers[
+                        "last-modified"
+                    ]
 
                 result = Response(
                     content=None, status_code=status_code, headers=response_headers
                 )
-                # Starlette otherwise adds Content-Length: 0 for the empty HEAD body.
-                if "Content-Length" not in response_headers:
+                # Starlette infers zero from the empty HEAD body, not the media.
+                if stream_info.is_vod and "content-length" not in response.headers:
                     del result.headers["content-length"]
                 return result
 
-        except httpx.RequestError as e:
-            logger.warning(f"HEAD request failed for {stream_url}: {e}")
-            raise HTTPException(
-                status_code=502, detail="Upstream HEAD request failed"
-            ) from e
+        except Exception as e:
+            logger.warning(
+                f"HEAD request failed for stream {stream_id}: {type(e).__name__}"
+            )
+            # Some live providers reject HEAD even when GET works.
+            status_code = 200
+            content_range = None
+            if stream_info.is_vod:
+                if isinstance(e, httpx.HTTPStatusError):
+                    status = e.response.status_code
+                    if status == 416:
+                        content_range = e.response.headers.get("content-range")
+                    if status not in (405, 501):
+                        status_code = status if status >= 400 else 502
+                elif isinstance(e, httpx.RequestError):
+                    status_code = 502
+                else:
+                    raise
+
+            result = Response(
+                content=None,
+                status_code=status_code,
+                headers={
+                    "Content-Type": content_type,
+                    "Accept-Ranges": "bytes",
+                    "Cache-Control": "no-cache, no-store, must-revalidate",
+                    "Access-Control-Allow-Origin": "*",
+                    "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
+                    "Access-Control-Allow-Headers": "*",
+                    "Access-Control-Expose-Headers": "*",
+                },
+            )
+            if stream_info.is_vod:
+                del result.headers["content-length"]
+                if content_range:
+                    result.headers["Content-Range"] = content_range
+            return result
 
     except HTTPException:
         raise
@@ -2400,6 +2459,8 @@ async def delete_oldest_stream_by_metadata(
                     stream_info.transcode_profile or "default",
                     ffmpeg_args=stream_info.transcode_ffmpeg_args,
                     metadata=stream_info.metadata,
+                    resolver_type=stream_info.resolver_type,
+                    resolver_args=stream_info.resolver_args,
                 )
                 if (
                     stream_info.normalization_input_id
@@ -2563,6 +2624,8 @@ async def delete_streams_by_metadata(
                             stream_info.transcode_profile or "default",
                             ffmpeg_args=stream_info.transcode_ffmpeg_args,
                             metadata=stream_info.metadata,
+                            resolver_type=stream_info.resolver_type,
+                            resolver_args=stream_info.resolver_args,
                         )
                         await stream_manager.pooled_manager.force_stop_stream(
                             stream_info.transcode_stream_key
@@ -2645,6 +2708,8 @@ async def delete_stream(stream_id: str):
                 stream_info.transcode_profile or "default",
                 ffmpeg_args=stream_info.transcode_ffmpeg_args,
                 metadata=stream_info.metadata,
+                resolver_type=stream_info.resolver_type,
+                resolver_args=stream_info.resolver_args,
             )
             if stream_info.normalization_input_id and stream_info.transcode_stream_key:
                 stream_key = stream_info.transcode_stream_key
@@ -2929,10 +2994,13 @@ async def health_check():
             "total_bytes_served": proxy_stats["total_bytes_served"],
             "stats": proxy_stats,
         }
-    except Exception as e:
-        logger.error(f"Error in health check: {e}")
+    except Exception:
+        # Log the full traceback server-side; never echo exception text to the
+        # caller (CodeQL py/stack-trace-exposure).
+        logger.exception("Error in health check")
         return JSONResponse(
-            status_code=500, content={"status": "error", "error": str(e)}
+            status_code=500,
+            content={"status": "error", "error": "Health check failed"},
         )
 
 
