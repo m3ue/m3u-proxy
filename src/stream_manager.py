@@ -3195,26 +3195,27 @@ class StreamManager:
                                                         f"Bitrate consistently below threshold for stream {stream_id}, "
                                                         f"triggering failover (attempt {failover_count + 1}/{max_failovers})"
                                                     )
-                                                    await select_failover(
+                                                    failover_ok = await select_failover(
                                                         stream_id, "low_bitrate"
                                                     )
-                                                    # Reset bitrate monitoring for new connection
+                                                    # Re-arm monitoring even if we keep the current response.
                                                     low_bitrate_count = 0
                                                     bitrate_monitoring_started = False
                                                     bitrate_check_start_time = None
                                                     bitrate_bytes_window = 0
-                                                    failover_count += 1
-                                                    # Close current connection
-                                                    if stream_context is not None:
-                                                        try:
-                                                            await stream_context.__aexit__(
-                                                                None, None, None
-                                                            )
-                                                        except Exception:
-                                                            pass
-                                                    stream_context = None
-                                                    response = None
-                                                    break  # Reconnect with new URL
+                                                    if failover_ok:
+                                                        failover_count += 1
+                                                        # Close current connection
+                                                        if stream_context is not None:
+                                                            try:
+                                                                await stream_context.__aexit__(
+                                                                    None, None, None
+                                                                )
+                                                            except Exception:
+                                                                pass
+                                                        stream_context = None
+                                                        response = None
+                                                        break  # Reconnect with new URL
                                         else:
                                             # Good bitrate - reset counter
                                             if low_bitrate_count > 0:
