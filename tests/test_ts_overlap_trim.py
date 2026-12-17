@@ -309,3 +309,209 @@ async def test_silent_reconnect_does_not_trim_when_disabled(monkeypatch):
     received = await _run_reconnect(monkeypatch, first, second, strict=True)
 
     assert received == first + second
+
+
+# ---------------------------------------------------------------------------
+# MPEG-TS aware behaviour: PCR early exits, torn packets, discontinuity flags
+# ---------------------------------------------------------------------------
+
+from ts_overlap import (  # noqa: E402
+    PCR_BASE_WRAP,
+    find_ts_sync,
+    partial_packet_length,
+    pcr_delta_seconds,
+)
+
+TS = 188
+# 90 PCR ticks per packet: 1 ms of media per packet, 1000 packets per second
+TICKS_PER_PACKET = 90
+
+
+def _pcr_bytes(pcr_base: int) -> bytes:
+    return bytes(
+        [
+            (pcr_base >> 25) & 0xFF,
+            (pcr_base >> 17) & 0xFF,
+            (pcr_base >> 9) & 0xFF,
+            (pcr_base >> 1) & 0xFF,
+            ((pcr_base & 1) << 7) | 0x7E,
+            0x00,
+        ]
+    )
+
+
+def _ts_packet(
+    pid: int, cc: int, pcr: int | None = None, adaptation: bool = False
+) -> bytes:
+    header = bytes([0x47, (pid >> 8) & 0x1F, pid & 0xFF])
+    if pcr is not None:
+        field = bytes([7, 0x10]) + _pcr_bytes(pcr)
+        return header + bytes([0x30 | cc]) + field + _payload(TS - 4 - len(field))
+    if adaptation:
+        field = bytes([1, 0x00])
+        return header + bytes([0x30 | cc]) + field + _payload(TS - 4 - len(field))
+    return header + bytes([0x10 | cc]) + _payload(TS - 4)
+
+
+def _ts_stream(packets: int, start_pcr: int = 900_000, pcr_every: int = 20) -> bytes:
+    """Single-PID TS where packet k is at start_pcr + k * 90 ticks (1 ms)."""
+    out = bytearray()
+    for k in range(packets):
+        pcr = (start_pcr + k * TICKS_PER_PACKET) % PCR_BASE_WRAP
+        out += _ts_packet(0x100, k & 0xF, pcr if k % pcr_every == 0 else None)
+    return bytes(out)
+
+
+def _ts_trimmer(max_wait=10.0):
+    return OverlapTrimmer(
+        signature_bytes=16384, max_search_bytes=64 << 20, max_wait_seconds=max_wait
+    )
+
+
+def _flagged_pids(data: bytes) -> list[int]:
+    pids = []
+    for i in range(0, len(data) - TS + 1, TS):
+        afc = (data[i + 3] >> 4) & 0x3
+        if afc & 0x2 and data[i + 4] >= 1 and data[i + 5] & 0x80:
+            pids.append(((data[i + 1] & 0x1F) << 8) | data[i + 2])
+    return pids
+
+
+def test_pcr_delta_handles_33_bit_wrap():
+    assert pcr_delta_seconds(100, PCR_BASE_WRAP - 90_000) == pytest.approx(
+        90_100 / 90_000
+    )
+    assert pcr_delta_seconds(PCR_BASE_WRAP - 90_000, 100) == pytest.approx(
+        -90_100 / 90_000
+    )
+
+
+def test_trimmer_releases_at_once_when_new_connection_is_past_the_splice():
+    stream = _ts_stream(30_000)
+    trimmer = _ts_trimmer()
+    trimmer.record(stream[: 20_000 * TS])
+    trimmer.arm()
+
+    # Provider reconnects at the live edge, 5s past what was delivered
+    chunk = stream[25_000 * TS : 25_000 * TS + CHUNK_SIZE]
+    out, result = trimmer.feed(chunk, now=0.0)
+
+    assert result == TRIM_NO_MATCH
+    assert out == chunk
+    assert "past the splice point" in trimmer.last_reason
+    assert trimmer.last_rewind_seconds == pytest.approx(-5.0, abs=0.05)
+
+
+def test_trimmer_releases_at_once_on_an_unrelated_timeline():
+    trimmer = _ts_trimmer()
+    trimmer.record(_ts_stream(5_000))
+    trimmer.arm()
+
+    chunk = _ts_stream(1_000, start_pcr=500_000_000)[:CHUNK_SIZE]
+    out, result = trimmer.feed(chunk, now=0.0)
+
+    assert result == TRIM_NO_MATCH
+    assert out == chunk
+    assert "unrelated timeline" in trimmer.last_reason
+
+
+def test_trimmer_gives_up_early_when_rewind_arrives_at_realtime():
+    stream = _ts_stream(45_000)
+    trimmer = _ts_trimmer(max_wait=10.0)
+    trimmer.record(stream[: 40_000 * TS])
+    trimmer.arm()
+
+    # New connection restarts 40s back and delivers 1s of media per second
+    first = stream[: 1_000 * TS]
+    second = stream[1_000 * TS : 2_000 * TS]
+    assert trimmer.feed(first, now=0.0) == (b"", TRIM_PENDING)
+    out, result = trimmer.feed(second, now=1.0)
+
+    assert result == TRIM_NO_MATCH
+    assert out == first + second
+    assert "too slow" in trimmer.last_reason
+    assert trimmer.last_rewind_seconds == pytest.approx(40.0, abs=0.05)
+
+
+def test_trimmer_matches_a_40_second_rewind_sent_as_a_burst():
+    stream = _ts_stream(50_000)
+    cut = 40_000 * TS
+    trimmer = _ts_trimmer()
+    trimmer.record(stream[:cut])
+    trimmer.arm()
+
+    # Provider resends its 40s buffer at about 20x realtime
+    out, result, now = b"", TRIM_PENDING, 0.0
+    offset = 0
+    while result == TRIM_PENDING:
+        out, result = trimmer.feed(stream[offset : offset + 2_000 * TS], now=now)
+        offset += 2_000 * TS
+        now += 0.1
+
+    assert result == TRIM_MATCHED
+    assert out == stream[cut:offset]
+    assert trimmer.last_trimmed_bytes == cut
+    assert trimmer.last_rewind_seconds == pytest.approx(40.0, abs=0.05)
+
+
+def test_completion_padding_finishes_a_torn_packet():
+    stream = _ts_stream(200)
+    trimmer = _ts_trimmer()
+
+    trimmer.record(stream[: 100 * TS + 50])
+    assert trimmer.completion_padding() == b"\xff" * (TS - 50)
+
+    aligned = _ts_trimmer()
+    aligned.record(stream[: 100 * TS])
+    assert aligned.completion_padding() == b""
+
+    assert partial_packet_length(_payload(5_000)) == 0
+
+
+def test_discontinuity_flags_only_the_first_packets_of_each_pid():
+    chunk = b"".join(
+        [
+            _ts_packet(0x100, 0, adaptation=True),  # first AF packet, no PCR
+            _ts_packet(0x101, 0, adaptation=True),
+            _ts_packet(0x100, 1, pcr=1_000),  # first PCR of the new timebase
+            _ts_packet(0x101, 1, adaptation=True),
+            _ts_packet(0x100, 2, pcr=2_000),
+            _ts_packet(0x100, 3),
+        ]
+    )
+
+    flagged = StreamManager._inject_ts_discontinuity(chunk)
+
+    assert _flagged_pids(flagged) == [0x100, 0x101, 0x100]
+    assert len(flagged) == len(chunk)
+
+
+@pytest.mark.asyncio
+async def test_untrimmed_splice_after_a_torn_packet_stays_aligned(monkeypatch):
+    # Old connection drops partway through a packet; the new one is on an
+    # unrelated timeline, so nothing can be trimmed.
+    first = _ts_stream(2_000)[: 1_999 * TS + 100]
+    second = _ts_stream(2_000, start_pcr=900_000_000)
+
+    received = await _run_reconnect(monkeypatch, first, second, strict=True)
+
+    padding = TS - 100
+    assert received[: len(first)] == first
+    assert received[len(first) : len(first) + padding] == b"\xff" * padding
+    spliced = received[len(first) + padding :]
+    assert len(spliced) == len(second)
+    assert all(received[i] == 0x47 for i in range(0, len(received), TS))
+    assert find_ts_sync(received) == 0
+    assert _flagged_pids(spliced) == [0x100]
+
+
+@pytest.mark.asyncio
+async def test_trimmed_splice_heals_a_torn_packet(monkeypatch):
+    stream = _ts_stream(8_000)
+    cut = 6_000 * TS + 77
+    # Provider restarts 2s behind the torn last packet
+    first, second = stream[:cut], stream[4_000 * TS :]
+
+    received = await _run_reconnect(monkeypatch, first, second, strict=True)
+
+    assert received == stream
