@@ -2085,23 +2085,26 @@ async def head_direct_stream(
                 return result
 
         except Exception as e:
+            upstream_status = (
+                e.response.status_code if isinstance(e, httpx.HTTPStatusError) else None
+            )
             logger.warning(
                 f"HEAD request failed for stream {stream_id}: {type(e).__name__}"
+                + (f" {upstream_status}" if upstream_status is not None else "")
             )
             # Some live providers reject HEAD even when GET works.
             status_code = 200
             content_range = None
             if stream_info.is_vod:
-                if isinstance(e, httpx.HTTPStatusError):
-                    status = e.response.status_code
-                    if status == 416:
+                if upstream_status is not None:
+                    if upstream_status == 416:
                         content_range = e.response.headers.get("content-range")
-                    if status not in (405, 501):
-                        status_code = status if status >= 400 else 502
-                elif isinstance(e, httpx.RequestError):
-                    status_code = 502
+                    if upstream_status not in (405, 501):
+                        status_code = upstream_status if upstream_status >= 400 else 502
                 else:
-                    raise
+                    # Connection failures and anything unexpected: a bad gateway,
+                    # never the exception text.
+                    status_code = 502
 
             result = Response(
                 content=None,

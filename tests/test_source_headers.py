@@ -237,3 +237,18 @@ async def test_hls_health_check_matches_playlist_fetch_headers(proxy):
     assert captured[0]["authorization"] == "Bearer synthetic"
     assert captured[0]["user-agent"] == "Editor/1.0"
     assert "referer" not in captured[0]
+
+
+@pytest.mark.asyncio
+async def test_vod_head_unexpected_error_is_a_bad_gateway_without_details(proxy):
+    manager, client = proxy
+
+    def origin(request):
+        raise RuntimeError("internal detail that must not leak")
+
+    set_origin(manager, origin)
+    sid = await manager.get_or_create_stream("https://origin.test/movie.mp4")
+    response = await client.head(f"/stream/{sid}")
+    assert response.status_code == 502
+    assert "internal detail" not in str(response.headers)
+    assert "content-length" not in response.headers
