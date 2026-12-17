@@ -16,6 +16,8 @@ from datetime import datetime, timezone
 import os
 import platform
 
+import httpx
+
 from stream_manager import StreamManager, DashProcessor, build_source_headers
 from events import EventManager
 from models import StreamEvent, EventType, WebhookConfig
@@ -2074,16 +2076,39 @@ async def head_direct_stream(
                         "last-modified"
                     ]
 
-                return Response(
+                result = Response(
                     content=None, status_code=status_code, headers=response_headers
                 )
+                # Starlette infers zero from the empty HEAD body, not the media.
+                if stream_info.is_vod and "content-length" not in response.headers:
+                    del result.headers["content-length"]
+                return result
 
         except Exception as e:
-            logger.warning(f"HEAD request failed for {stream_url}: {e}")
-            # Return basic HEAD response even if origin HEAD fails
-            return Response(
+            upstream_status = (
+                e.response.status_code if isinstance(e, httpx.HTTPStatusError) else None
+            )
+            logger.warning(
+                f"HEAD request failed for stream {stream_id}: {type(e).__name__}"
+                + (f" {upstream_status}" if upstream_status is not None else "")
+            )
+            # Some live providers reject HEAD even when GET works.
+            status_code = 200
+            content_range = None
+            if stream_info.is_vod:
+                if upstream_status is not None:
+                    if upstream_status == 416:
+                        content_range = e.response.headers.get("content-range")
+                    if upstream_status not in (405, 501):
+                        status_code = upstream_status if upstream_status >= 400 else 502
+                else:
+                    # Connection failures and anything unexpected: a bad gateway,
+                    # never the exception text.
+                    status_code = 502
+
+            result = Response(
                 content=None,
-                status_code=200,
+                status_code=status_code,
                 headers={
                     "Content-Type": content_type,
                     "Accept-Ranges": "bytes",
@@ -2094,6 +2119,11 @@ async def head_direct_stream(
                     "Access-Control-Expose-Headers": "*",
                 },
             )
+            if stream_info.is_vod:
+                del result.headers["content-length"]
+                if content_range:
+                    result.headers["Content-Range"] = content_range
+            return result
 
     except HTTPException:
         raise
