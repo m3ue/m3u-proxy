@@ -59,6 +59,37 @@ def sources(monkeypatch, manager, factories):
     return opened, closed
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("replacement", [None, B])
+async def test_low_bitrate_only_reconnects_with_replacement(
+    manager, monkeypatch, replacement
+):
+    monkeypatch.setattr(settings, "ENABLE_BITRATE_MONITORING", True)
+    monkeypatch.setattr(settings, "BITRATE_MONITORING_GRACE_PERIOD", 0)
+    monkeypatch.setattr(settings, "BITRATE_CHECK_INTERVAL", 0)
+    monkeypatch.setattr(settings, "BITRATE_FAILOVER_THRESHOLD", 1)
+    monkeypatch.setattr(settings, "MIN_BITRATE_THRESHOLD", 10**9)
+    resolve = AsyncMock(return_value=replacement)
+    monkeypatch.setattr(manager, "_resolve_next_failover_url", resolve)
+    opened, closed = sources(
+        monkeypatch, manager, {A: lambda: chunks(count=8), B: lambda: chunks(b"B")}
+    )
+    sid = await manager.get_or_create_stream(
+        A, failover_resolver_url="http://resolver.example/next"
+    )
+    response = await manager.stream_continuous_direct(sid, "client")
+    reader = response.body_iterator
+    try:
+        # Two grace chunks, one low window, then the next payload.
+        data = [await anext(reader) for _ in range(4)]
+        resolve.assert_awaited_once_with(sid, reason="low_bitrate")
+        assert opened == ([A, B] if replacement else [A])
+        assert data == [b"A"] * 3 + [b"B" if replacement else b"A"]
+    finally:
+        await reader.aclose()
+    assert len(closed) == len(opened)
+
+
 def test_defaults_and_nullable_schema():
     from api import StreamCreateRequest
 

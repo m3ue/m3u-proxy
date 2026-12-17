@@ -113,19 +113,26 @@ STRICT_LIVE_TS_CIRCUIT_BREAKER_COOLDOWN=60
 STRICT_LIVE_TS_PREBUFFER_TIMEOUT=10
 
 # Overlap trimming on silent reconnect (default: true)
-# Providers that close the connection periodically usually restart from their
-# rolling buffer, slightly behind what the client already received. The proxy
-# locates the last delivered bytes in the new connection and drops everything
-# up to them, so playback continues from the exact next byte (no jump-back).
-# If no match is found, the held data is forwarded unchanged.
-# The search stops at whichever limit is hit first (MAX_SEARCH_SIZE bytes or
-# MAX_WAIT seconds). For high-bitrate (e.g. 4K) channels whose providers resend
-# more than 8 MB after a reconnect, raise both: a larger MAX_SEARCH_SIZE has no
-# effect if MAX_WAIT expires first.
+# Providers that close or stall the connection periodically usually restart
+# from their rolling buffer, often 30-50 seconds behind what the client already
+# received. The proxy locates the last delivered bytes in the new connection and
+# drops everything up to them, so playback continues from the exact next byte
+# (no jump-back or replayed section in recordings). If no match is found, the
+# held data is forwarded unchanged.
+# While searching, the proxy reads the new connection's PCR timestamps and stops
+# holding data as soon as a match can no longer come: the new connection is
+# already past the splice point, is on an unrelated timeline, or is arriving too
+# slowly to reach the splice point within MAX_WAIT. Otherwise the search stops at
+# whichever limit is hit first (MAX_SEARCH_SIZE bytes or MAX_WAIT seconds), so
+# MAX_SEARCH_SIZE has to cover the provider's whole rewind (50s at 10 Mbps is
+# about 62 MB).
+# When a splice is not trimmed and the old connection ended partway through a
+# TS packet, that packet is completed with stuffing bytes so the new data stays
+# packet-aligned, and only the first packet per PID is flagged as discontinuous.
 STRICT_LIVE_TS_OVERLAP_TRIM=true
 STRICT_LIVE_TS_OVERLAP_SIGNATURE_SIZE=16384
-STRICT_LIVE_TS_OVERLAP_MAX_SEARCH_SIZE=8388608
-STRICT_LIVE_TS_OVERLAP_MAX_WAIT=0.5
+STRICT_LIVE_TS_OVERLAP_MAX_SEARCH_SIZE=67108864
+STRICT_LIVE_TS_OVERLAP_MAX_WAIT=10
 ```
 
 ### Per-Stream Configuration (API)

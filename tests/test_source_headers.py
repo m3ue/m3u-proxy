@@ -134,16 +134,72 @@ async def test_head_does_not_send_player_range_for_live_streams(proxy):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("status", [400, 403, 404, 405, 416, 458, 501, 503])
-async def test_head_response_handling_is_unchanged_on_provider_errors(proxy, status):
+@pytest.mark.parametrize(
+    "status", [400, 401, 403, 404, 405, 416, 458, 500, 501, 503, None]
+)
+async def test_live_head_keeps_fallback_on_provider_errors(proxy, status):
     manager, client = proxy
-    set_origin(manager, lambda request: httpx.Response(status))
-    sid = await manager.get_or_create_stream("https://origin.test/movie.mp4")
 
+    def origin(request):
+        if status is None:
+            raise httpx.ReadError("connection dropped")
+        return httpx.Response(status)
+
+    set_origin(manager, origin)
+    sid = await manager.get_or_create_stream("https://origin.test/live/1.ts")
     response = await client.head(f"/stream/{sid}")
     assert response.status_code == 200
+    assert response.headers["content-type"] == "video/mp2t"
+    assert response.headers["accept-ranges"] == "bytes"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "status", [400, 401, 403, 404, 405, 416, 458, 500, 501, 503, None]
+)
+async def test_vod_head_errors_do_not_report_an_empty_file(proxy, status):
+    manager, client = proxy
+    methods = []
+
+    def origin(request):
+        methods.append(request.method)
+        if status is None:
+            raise httpx.ReadError("connection dropped")
+        headers = {"Content-Length": "55"}  # Error page, not the movie.
+        if status == 416:
+            headers["Content-Range"] = "bytes */16"
+        return httpx.Response(status, headers=headers)
+
+    set_origin(manager, origin)
+    sid = await manager.get_or_create_stream("https://origin.test/movie.mp4")
+    response = await client.head(f"/stream/{sid}", headers={"Range": "bytes=20-"})
+    assert methods == ["HEAD"]
+    assert response.status_code == {405: 200, 501: 200, None: 502}.get(status, status)
     assert response.headers["content-type"] == "video/mp4"
     assert response.headers["accept-ranges"] == "bytes"
+    assert "content-length" not in response.headers
+    if status == 416:
+        assert response.headers["content-range"] == "bytes */16"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status, length", [(200, None), (200, "0"), (206, "8")])
+async def test_vod_head_metadata_and_known_lengths(proxy, status, length):
+    manager, client = proxy
+    headers = {"Content-Type": "text/plain", "Accept-Ranges": "none"}
+    if length is not None:
+        headers["Content-Length"] = length
+    if status == 206:
+        headers["Content-Range"] = "bytes 8-15/16"
+    set_origin(manager, lambda request: httpx.Response(status, headers=headers))
+    sid = await manager.get_or_create_stream("https://origin.test/movie.mp4")
+    response = await client.head(f"/stream/{sid}", headers={"Range": "bytes=8-"})
+    assert response.status_code == status
+    assert response.headers["content-type"] == "video/mp4"
+    assert response.headers["accept-ranges"] == "bytes"
+    assert response.headers.get("content-length") == length
+    if status == 206:
+        assert response.headers["content-range"] == "bytes 8-15/16"
 
 
 @pytest.mark.asyncio
@@ -181,3 +237,18 @@ async def test_hls_health_check_matches_playlist_fetch_headers(proxy):
     assert captured[0]["authorization"] == "Bearer synthetic"
     assert captured[0]["user-agent"] == "Editor/1.0"
     assert "referer" not in captured[0]
+
+
+@pytest.mark.asyncio
+async def test_vod_head_unexpected_error_is_a_bad_gateway_without_details(proxy):
+    manager, client = proxy
+
+    def origin(request):
+        raise RuntimeError("internal detail that must not leak")
+
+    set_origin(manager, origin)
+    sid = await manager.get_or_create_stream("https://origin.test/movie.mp4")
+    response = await client.head(f"/stream/{sid}")
+    assert response.status_code == 502
+    assert "internal detail" not in str(response.headers)
+    assert "content-length" not in response.headers
