@@ -1383,18 +1383,25 @@ class StreamManager:
 
     @staticmethod
     def _inject_ts_discontinuity(chunk: bytes) -> bytes:
-        """Set the discontinuity_indicator bit in every TS packet adaptation field found in chunk.
+        """Set the discontinuity_indicator at the start of each PID in chunk.
 
-        Called once on the first chunk after a silent reconnect so downstream players
-        (ChannelsDVR, VLC, etc.) know to reinitialise their decoders at the splice point.
-        Only touches packets that already carry an adaptation field with at least one flags
-        byte — no structural changes to packet layout are made.
+        Called once on the first chunk after a splice (silent reconnect or failover)
+        so downstream players and recorders (ChannelsDVR, VLC, etc.) know to
+        reinitialise at that point. Per PID, the flag goes on the first packet that
+        has an adaptation field, plus the first one carrying a PCR if that comes
+        later, as the spec requires for the new timebase. Flagging every packet in
+        the chunk instead would make players treat each PCR in it (a held trim
+        buffer can be tens of MB) as a fresh discontinuity. Only packets that
+        already carry an adaptation field with a flags byte are touched, so packet
+        layout never changes.
         """
         PACKET_SIZE = 188
         if len(chunk) < PACKET_SIZE:
             return chunk
 
         result = bytearray(chunk)
+        flagged_pids: set[int] = set()
+        pcr_flagged_pids: set[int] = set()
         i = 0
         # Sync to first valid 0x47 sync byte.
         while i < len(result) - PACKET_SIZE and result[i] != 0x47:
@@ -1407,10 +1414,51 @@ class StreamManager:
             afc = (result[i + 3] >> 4) & 0x3
             # afc 2 = adaptation only, 3 = adaptation + payload; both have AF at byte i+4
             if afc in (2, 3) and result[i + 4] >= 1:
-                result[i + 5] |= 0x80  # discontinuity_indicator
+                pid = ((result[i + 1] & 0x1F) << 8) | result[i + 2]
+                has_pcr = result[i + 4] >= 7 and bool(result[i + 5] & 0x10)
+                if pid not in flagged_pids or (has_pcr and pid not in pcr_flagged_pids):
+                    result[i + 5] |= 0x80  # discontinuity_indicator
+                    flagged_pids.add(pid)
+                    if has_pcr:
+                        pcr_flagged_pids.add(pid)
             i += PACKET_SIZE
 
         return bytes(result)
+
+    def _splice_chunk(
+        self,
+        chunk: bytes,
+        overlap_trimmer: Optional[OverlapTrimmer],
+        stream_id: str,
+    ) -> bytes:
+        """Prepare the first chunk after an untrimmed splice for the client.
+
+        Flags the discontinuity and, when the old connection ended partway through
+        a TS packet, completes that packet with stuffing so the new data stays
+        packet-aligned (a misaligned splice makes recorders drop packets while
+        they resync).
+        """
+        chunk = self._inject_ts_discontinuity(chunk)
+        if overlap_trimmer is not None:
+            padding = overlap_trimmer.completion_padding()
+            if padding:
+                logger.info(
+                    f"Completed a TS packet cut short by the previous upstream connection "
+                    f"for stream {stream_id} ({len(padding)} stuffing bytes)"
+                )
+                chunk = padding + chunk
+        return chunk
+
+    @staticmethod
+    def _describe_trim(overlap_trimmer: OverlapTrimmer) -> str:
+        """Rewind and hold details of the last overlap search, for logs."""
+        details = []
+        if overlap_trimmer.last_rewind_seconds is not None:
+            details.append(
+                f"new connection started {overlap_trimmer.last_rewind_seconds:.1f}s behind"
+            )
+        details.append(f"held {overlap_trimmer.last_hold_seconds:.1f}s")
+        return ", ".join(details)
 
     def _broadcast_chunk_to_subscribers(self, stream_id: str, chunk: bytes) -> None:
         """Broadcast a chunk from the primary reader to all subscriber queues."""
@@ -2033,18 +2081,20 @@ class StreamManager:
                         mark_discontinuity = False
                         logger.info(
                             f"Promoted primary trimmed {overlap_trimmer.last_trimmed_bytes} "
-                            f"bytes of replayed overlap for stream {stream_id}"
+                            f"bytes of replayed overlap for stream {stream_id} "
+                            f"({self._describe_trim(overlap_trimmer)})"
                         )
                     elif trim_result == TRIM_NO_MATCH:
                         logger.info(
-                            f"Promoted primary found no overlap for stream {stream_id}, "
+                            f"Promoted primary found no overlap for stream {stream_id} "
+                            f"({overlap_trimmer.last_reason}; {self._describe_trim(overlap_trimmer)}), "
                             f"forwarding {len(chunk)} held bytes unchanged"
                         )
                     if not chunk:
                         continue
 
                 if mark_discontinuity:
-                    chunk = self._inject_ts_discontinuity(chunk)
+                    chunk = self._splice_chunk(chunk, overlap_trimmer, stream_id)
                     mark_discontinuity = False
 
                 if cancel_event.is_set():
@@ -2746,7 +2796,9 @@ class StreamManager:
                                     # after a failover so the player reinitialises decoders
                                     # before it sees any post-splice data.
                                     if mark_discontinuity:
-                                        chunk = self._inject_ts_discontinuity(chunk)
+                                        chunk = self._splice_chunk(
+                                            chunk, overlap_trimmer, stream_id
+                                        )
                                         mark_discontinuity = False
                                     # Broadcast before yielding (see _promoted_primary_generate).
                                     self._broadcast_chunk_to_subscribers(
@@ -3053,11 +3105,14 @@ class StreamManager:
                                     mark_discontinuity = False
                                     logger.info(
                                         f"STRICT MODE: Trimmed {overlap_trimmer.last_trimmed_bytes} bytes of replayed "
-                                        f"overlap after silent reconnect for client {client_id}"
+                                        f"overlap after silent reconnect for stream {stream_id}, client {client_id} "
+                                        f"({self._describe_trim(overlap_trimmer)})"
                                     )
                                 elif trim_result == TRIM_NO_MATCH:
                                     logger.info(
-                                        f"STRICT MODE: No overlap found after silent reconnect for client {client_id}, "
+                                        f"STRICT MODE: No overlap found after silent reconnect for stream {stream_id}, "
+                                        f"client {client_id} ({overlap_trimmer.last_reason}; "
+                                        f"{self._describe_trim(overlap_trimmer)}), "
                                         f"forwarding {len(chunk)} held bytes unchanged"
                                     )
                                 if not chunk:
@@ -3066,7 +3121,9 @@ class StreamManager:
                                     continue
 
                             if mark_discontinuity:
-                                chunk = self._inject_ts_discontinuity(chunk)
+                                chunk = self._splice_chunk(
+                                    chunk, overlap_trimmer, stream_id
+                                )
                                 mark_discontinuity = False
                             # Broadcast before yielding (see _promoted_primary_generate).
                             self._broadcast_chunk_to_subscribers(stream_id, chunk)
@@ -3138,26 +3195,27 @@ class StreamManager:
                                                         f"Bitrate consistently below threshold for stream {stream_id}, "
                                                         f"triggering failover (attempt {failover_count + 1}/{max_failovers})"
                                                     )
-                                                    await select_failover(
+                                                    failover_ok = await select_failover(
                                                         stream_id, "low_bitrate"
                                                     )
-                                                    # Reset bitrate monitoring for new connection
+                                                    # Re-arm monitoring even if we keep the current response.
                                                     low_bitrate_count = 0
                                                     bitrate_monitoring_started = False
                                                     bitrate_check_start_time = None
                                                     bitrate_bytes_window = 0
-                                                    failover_count += 1
-                                                    # Close current connection
-                                                    if stream_context is not None:
-                                                        try:
-                                                            await stream_context.__aexit__(
-                                                                None, None, None
-                                                            )
-                                                        except Exception:
-                                                            pass
-                                                    stream_context = None
-                                                    response = None
-                                                    break  # Reconnect with new URL
+                                                    if failover_ok:
+                                                        failover_count += 1
+                                                        # Close current connection
+                                                        if stream_context is not None:
+                                                            try:
+                                                                await stream_context.__aexit__(
+                                                                    None, None, None
+                                                                )
+                                                            except Exception:
+                                                                pass
+                                                        stream_context = None
+                                                        response = None
+                                                        break  # Reconnect with new URL
                                         else:
                                             # Good bitrate - reset counter
                                             if low_bitrate_count > 0:
@@ -3351,7 +3409,8 @@ class StreamManager:
                             )
                             if time_since_last_chunk > circuit_breaker_timeout:
                                 logger.error(
-                                    f"STRICT MODE: Circuit breaker triggered - no data for {time_since_last_chunk:.1f}s (threshold: {circuit_breaker_timeout}s)"
+                                    f"STRICT MODE: Circuit breaker triggered for stream {stream_id}, client {client_id} - "
+                                    f"no data for {time_since_last_chunk:.1f}s (threshold: {circuit_breaker_timeout}s)"
                                 )
                                 # Mark upstream as bad
                                 cooldown_seconds = (
@@ -3520,8 +3579,13 @@ class StreamManager:
                                 )
                             else:
                                 silent_reconnect_count += 1
+                                ended_how = (
+                                    "stalled (no data received)"
+                                    if exit_reason == "timeout"
+                                    else "closed by provider"
+                                )
                                 logger.info(
-                                    f"Live stream closed by provider for client {client_id} "
+                                    f"Live stream {ended_how} for stream {stream_id}, client {client_id} "
                                     f"({chunks_this_connection} chunks this connection, "
                                     f"{bytes_served} bytes total) — "
                                     f"reconnecting to same URL (silent reconnect #{silent_reconnect_count})"

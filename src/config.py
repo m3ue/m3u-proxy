@@ -182,19 +182,24 @@ class Settings(BaseSettings):
     LIVE_SINGLE_RECOVERY_PER_EXIT: bool = False
 
     # Overlap trimming on silent reconnect (Strict Live TS Mode only).
-    # Providers that close periodically usually restart from their rolling buffer,
-    # a few seconds behind the last byte already sent, which makes players replay
-    # that section. When enabled, the tail of the delivered stream is located in
-    # the new connection and everything up to it is dropped, so playback resumes
-    # from the exact next byte. If no match is found, data is forwarded unchanged.
+    # Providers that close or stall periodically usually restart from their rolling
+    # buffer, often 30-50 seconds behind the last byte already sent, which makes
+    # players and recorders replay that section. When enabled, the tail of the
+    # delivered stream is located in the new connection and everything up to it is
+    # dropped, so playback resumes from the exact next byte. If no match is found,
+    # data is forwarded unchanged. The new connection's PCR timestamps end the search
+    # early when no match can come (already past the splice point, an unrelated
+    # timeline, or catching up too slowly), so the limits below only apply while the
+    # provider is still sending its replayed buffer.
     STRICT_LIVE_TS_OVERLAP_TRIM: bool = True
     # Bytes of the delivered tail used as the match signature
     STRICT_LIVE_TS_OVERLAP_SIGNATURE_SIZE: int = 16384  # 16 KB
-    # Maximum bytes to hold from the new connection while searching for the overlap
-    STRICT_LIVE_TS_OVERLAP_MAX_SEARCH_SIZE: int = 8388608  # 8 MB
+    # Maximum bytes to hold from the new connection while searching for the overlap.
+    # Must cover the provider's whole rewind: 50s at 10 Mbps is about 62 MB.
+    STRICT_LIVE_TS_OVERLAP_MAX_SEARCH_SIZE: int = 67108864  # 64 MB
     # Maximum seconds (after the first byte of the new connection) to hold data while searching.
     # Whichever limit is hit first ends the search, so raise this together with MAX_SEARCH_SIZE.
-    STRICT_LIVE_TS_OVERLAP_MAX_WAIT: float = 0.5
+    STRICT_LIVE_TS_OVERLAP_MAX_WAIT: float = 10.0
 
     # Bitrate Quality Monitoring - detect slow/degraded streams and trigger failover
     # Enable bitrate monitoring for automatic failover on degraded streams
