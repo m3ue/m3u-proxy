@@ -138,6 +138,9 @@ class StreamInfo:
     is_variant_stream: bool = False
     # Custom metadata - arbitrary key/value pairs for external identification
     metadata: Dict[str, str] = field(default_factory=dict)
+    # Metadata the failover resolver returned with its URL, merged into metadata once the
+    # switch to that URL takes effect (see _apply_failover_metadata)
+    pending_failover_metadata: Optional[Dict[str, Any]] = None
     headers: Dict[str, str] = field(default_factory=dict)
     # Transcoding configuration
     is_transcoded: bool = False
@@ -5079,6 +5082,7 @@ class StreamManager:
             # Update stream info
             old_url = stream_info.current_url
             stream_info.current_url = next_url
+            self._apply_failover_metadata(stream_info)
             # Note: current_failover_index is already incremented by _resolve_next_failover_url
             stream_info.failover_attempts += 1
             stream_info.last_failover_time = datetime.now(timezone.utc)
@@ -5102,6 +5106,8 @@ class StreamManager:
 
         except Exception as e:
             logger.error(f"Failover attempt failed for stream {stream_id}: {e}")
+            # The switch didn't happen, so the stream keeps counting where it did
+            stream_info.pending_failover_metadata = None
 
             # Capture HTTP status code for failover resolver context
             if isinstance(e, httpx.HTTPStatusError):
@@ -6057,17 +6063,22 @@ class StreamManager:
                 if next_url:
                     logger.info(f"Failover resolver returned URL: {next_url}")
                     stream_info.current_failover_index += 1
+                    stream_info.pending_failover_metadata = self._resolver_metadata(
+                        data.get("metadata")
+                    )
                     return next_url
                 else:
                     logger.info(
                         f"No viable failover URL available from resolver for stream {stream_id}"
                     )
+                    stream_info.pending_failover_metadata = None
                     return None
 
             except Exception as e:
                 logger.error(
                     f"Error calling failover resolver for stream {stream_id}: {e}"
                 )
+                stream_info.pending_failover_metadata = None
                 return None
 
         # Fall back to static failover URLs list
@@ -6081,11 +6092,48 @@ class StreamManager:
                 return None
             next_url = stream_info.failover_urls[next_index]
             stream_info.current_failover_index = next_index
+            stream_info.pending_failover_metadata = None
             logger.info(f"Using static failover URL #{next_index}: {next_url}")
             return next_url
 
         # No failover mechanism available
         return None
+
+    # The metadata keys a failover resolver may change: the ones the editor's capacity
+    # checks count a stream's upstream connection by. Identity keys (the stream's id, its
+    # original playlist and channel) stay, so viewers keep sharing the stream and the
+    # resolver keeps walking the same failover list.
+    RESOLVER_METADATA_KEYS = (
+        "playlist_uuid",
+        "source_playlist_uuid",
+        "provider_profile_id",
+    )
+
+    @classmethod
+    def _resolver_metadata(cls, metadata: Any) -> Optional[Dict[str, Any]]:
+        """The resolver's metadata limited to the keys it may change, or None."""
+        if not isinstance(metadata, dict):
+            return None
+        allowed = {
+            key: value
+            for key, value in metadata.items()
+            if key in cls.RESOLVER_METADATA_KEYS
+        }
+        return allowed or None
+
+    @staticmethod
+    def _apply_failover_metadata(stream_info: StreamInfo) -> None:
+        """Merge the resolver's metadata once its URL is the stream's (a null value
+        removes the key), so the stream counts against the source it now uses."""
+        pending = stream_info.pending_failover_metadata
+        stream_info.pending_failover_metadata = None
+        if not pending:
+            return
+        for key, value in pending.items():
+            if value is None:
+                stream_info.metadata.pop(key, None)
+            else:
+                stream_info.metadata[key] = value
 
     async def _try_update_failover_url(
         self, stream_id: str, reason: str = "manual"
@@ -6145,6 +6193,7 @@ class StreamManager:
             or stream_info.direct_generation != expected_generation
             or not self._is_qsv_owned_input(stream_info)
         ):
+            stream_info.pending_failover_metadata = None
             return False
 
         if not next_url:
@@ -6153,6 +6202,7 @@ class StreamManager:
 
         # Update stream info
         stream_info.current_url = next_url
+        self._apply_failover_metadata(stream_info)
         stream_info.failover_attempts += 1
         stream_info.last_failover_time = datetime.now(timezone.utc)
 
