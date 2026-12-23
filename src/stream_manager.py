@@ -620,6 +620,8 @@ class StreamManager:
         # Key: connection_id (unique per streaming request), Value: asyncio.Event that gets set when stream should stop
         # Changed from client_id to connection_id to fix race condition when clients make concurrent connections
         self.connection_cancel_events: Dict[str, asyncio.Event] = {}
+        # A seek can replace a paused range while it still has a write pending.
+        self._vod_writes: Dict[str, datetime] = {}  # connection_id -> write start
 
         # Direct stream broadcasting — shares one upstream connection across multiple clients.
         # For non-transcoded live streams, the first client ("primary") reads from the provider
@@ -1262,6 +1264,9 @@ class StreamManager:
             client_info = self.clients[client_id]
             stream_id = client_info.stream_id
 
+            effective_conn_id = connection_id or client_info.active_connection_id
+            self._vod_writes.pop(effective_conn_id, None)
+
             # Check if this cleanup request is for the current active connection
             # If connection_id is provided but doesn't match, skip cleanup to prevent
             # race condition where an old connection cleans up a new one
@@ -1276,7 +1281,6 @@ class StreamManager:
                 return
 
             # Signal the streaming generator to stop
-            effective_conn_id = connection_id or client_info.active_connection_id
             if connection_id and connection_id in self.connection_cancel_events:
                 self.connection_cancel_events[connection_id].set()
                 logger.info(
@@ -3114,7 +3118,16 @@ class StreamManager:
                                 mark_discontinuity = False
                             # Broadcast before yielding (see _promoted_primary_generate).
                             self._broadcast_chunk_to_subscribers(stream_id, chunk)
-                            yield chunk
+                            if stream_info.is_vod:
+                                self._vod_writes[connection_id] = datetime.now(
+                                    timezone.utc
+                                )
+                                try:
+                                    yield chunk
+                                finally:
+                                    self._vod_writes.pop(connection_id, None)
+                            else:
+                                yield chunk
                             if overlap_trimmer is not None:
                                 overlap_trimmer.record(chunk)
                             bytes_served += len(chunk)
@@ -6275,6 +6288,17 @@ class StreamManager:
             if (
                 current_time - client_info.last_access
             ).total_seconds() <= self.client_timeout:
+                continue
+
+            # A paused player or a full playback buffer can leave the generator
+            # suspended at yield. Give that write time to finish. While reading
+            # upstream or between ranges there's no pending write to protect.
+            started = self._vod_writes.get(client_info.active_connection_id)
+            if (
+                started
+                and (current_time - started).total_seconds()
+                < settings.VOD_WRITE_TIMEOUT
+            ):
                 continue
 
             # Client has exceeded the inactive threshold. Before evicting,

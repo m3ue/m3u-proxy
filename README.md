@@ -249,6 +249,10 @@ API_TOKEN=your_secret_token_here
 # Client timeout (seconds)
 CLIENT_TIMEOUT=300
 
+# How long a direct VOD player can stop reading a response (seconds) before
+# idle cleanup can drop it. Disconnects still release the client immediately.
+VOD_WRITE_TIMEOUT=3600
+
 # Cleanup interval (seconds)
 CLEANUP_INTERVAL=60
 
