@@ -141,6 +141,8 @@ class StreamInfo:
     # Metadata the failover resolver returned with its URL, merged into metadata once the
     # switch to that URL takes effect (see _apply_failover_metadata)
     pending_failover_metadata: Optional[Dict[str, Any]] = None
+    # A resolver-selected entry point need not appear in the static URL list.
+    resolved_entry_url: Optional[str] = field(default=None, repr=False)
     headers: Dict[str, str] = field(default_factory=dict)
     # Transcoding configuration
     is_transcoded: bool = False
@@ -2563,6 +2565,8 @@ class StreamManager:
                 known_urls = [stream_info.original_url] + (
                     stream_info.failover_urls or []
                 )
+                if not stream_info.is_vod and stream_info.resolved_entry_url:
+                    known_urls.append(stream_info.resolved_entry_url)
                 if (
                     stream_info.current_url
                     and stream_info.current_url not in known_urls
@@ -2571,7 +2575,9 @@ class StreamManager:
                         f"Sticky origin {stream_info.current_url} failed during direct stream. "
                         f"Reverting to configured entry point."
                     )
-                    stream_info.current_url = None
+                    stream_info.current_url = (
+                        None if stream_info.is_vod else stream_info.resolved_entry_url
+                    )
                     return True
 
                 return False
@@ -6125,6 +6131,8 @@ class StreamManager:
     def _apply_failover_metadata(stream_info: StreamInfo) -> None:
         """Merge the resolver's metadata once its URL is the stream's (a null value
         removes the key), so the stream counts against the source it now uses."""
+        if stream_info.failover_resolver_url and not stream_info.is_vod:
+            stream_info.resolved_entry_url = stream_info.current_url
         pending = stream_info.pending_failover_metadata
         stream_info.pending_failover_metadata = None
         if not pending:
