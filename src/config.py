@@ -201,6 +201,16 @@ class Settings(BaseSettings):
     # Maximum seconds (after the first byte of the new connection) to hold data while searching.
     # Whichever limit is hit first ends the search, so raise this together with MAX_SEARCH_SIZE.
     STRICT_LIVE_TS_OVERLAP_MAX_WAIT: float = 10.0
+    # Also trim the overlap after a failover (Strict Live TS Mode, with
+    # STRICT_LIVE_TS_OVERLAP_TRIM on). Meant for failover between accounts of the
+    # same provider, such as a Provider Pool, which usually serve byte-identical
+    # MPEG-TS: the replacement connection often starts a few seconds behind what the
+    # client already has. Uses the signature and search limits above. On a match the
+    # client continues from the exact next byte with no discontinuity marker; on no
+    # match the held data is forwarded with the usual discontinuity handling. The
+    # replacement is held while searching, up to the limits above, so a long search
+    # can drain the player's buffer. Off by default.
+    STRICT_LIVE_TS_FAILOVER_OVERLAP_TRIM: bool = False
 
     # Bitrate Quality Monitoring - detect slow/degraded streams and trigger failover
     # Enable bitrate monitoring for automatic failover on degraded streams

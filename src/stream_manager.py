@@ -2680,6 +2680,10 @@ class StreamManager:
                 and settings.STRICT_LIVE_TS_OVERLAP_TRIM
                 else None
             )
+            # What armed the pending trim, for the log line, and the failover the
+            # trimmer was last armed for (each failover is trimmed once).
+            overlap_trim_cause = "silent reconnect"
+            trim_armed_for_failover = 0
             broke_for_failover = (
                 False  # True when inner loop broke due to failover_event detection
             )
@@ -2759,6 +2763,17 @@ class StreamManager:
                     # this only triggers for failovers (failover_count > 0).
                     if failover_count > 0:
                         mark_discontinuity = True
+                    # A replacement account often replays what the client already has.
+                    # Look for the delivered tail in it, once per failover; a retry of
+                    # the same failover keeps the search that is already pending.
+                    if (
+                        overlap_trimmer is not None
+                        and settings.STRICT_LIVE_TS_FAILOVER_OVERLAP_TRIM
+                        and failover_count > trim_armed_for_failover
+                    ):
+                        trim_armed_for_failover = failover_count
+                        if overlap_trimmer.arm():
+                            overlap_trim_cause = "failover"
 
                     try:
                         # Get current URL (may have changed due to failover)
@@ -2900,11 +2915,17 @@ class StreamManager:
                         # Pre-buffering for Strict Live TS Mode
                         # Skip pre-buffer on silent reconnects to avoid replaying upstream
                         # rolling-buffer data that was already sent to the client.
+                        # Also skipped while an overlap trim is pending: pre-buffered
+                        # chunks go straight to the client, past the trimmer, and the
+                        # trimmer already holds data until it knows where to resume.
                         target_prebuffer = (
                             settings.STRICT_LIVE_TS_PREBUFFER_SIZE
                             if strict_mode_enabled
                             and stream_info.is_live_continuous
                             and not skip_prebuffer
+                            and not (
+                                overlap_trimmer is not None and overlap_trimmer.pending
+                            )
                             else 0
                         )
                         skip_prebuffer = False
@@ -3255,12 +3276,12 @@ class StreamManager:
                                     mark_discontinuity = False
                                     logger.info(
                                         f"STRICT MODE: Trimmed {overlap_trimmer.last_trimmed_bytes} bytes of replayed "
-                                        f"overlap after silent reconnect for stream {stream_id}, client {client_id} "
+                                        f"overlap after {overlap_trim_cause} for stream {stream_id}, client {client_id} "
                                         f"({self._describe_trim(overlap_trimmer)})"
                                     )
                                 elif trim_result == TRIM_NO_MATCH:
                                     logger.info(
-                                        f"STRICT MODE: No overlap found after silent reconnect for stream {stream_id}, "
+                                        f"STRICT MODE: No overlap found after {overlap_trim_cause} for stream {stream_id}, "
                                         f"client {client_id} ({overlap_trimmer.last_reason}; "
                                         f"{self._describe_trim(overlap_trimmer)}), "
                                         f"forwarding {len(chunk)} held bytes unchanged"
@@ -3672,6 +3693,7 @@ class StreamManager:
                                 mark_discontinuity = True
                                 if overlap_trimmer is not None:
                                     overlap_trimmer.arm()
+                                    overlap_trim_cause = "silent reconnect"
                                 chunk_count_at_last_reconnect = chunk_count
                                 continue  # Reconnect to same URL, client stays connected
                             if has_failover and failover_count < max_failovers:
@@ -3753,6 +3775,7 @@ class StreamManager:
                                 mark_discontinuity = True
                                 if overlap_trimmer is not None:
                                     overlap_trimmer.arm()
+                                    overlap_trim_cause = "silent reconnect"
                                 chunk_count_at_last_reconnect = chunk_count
                                 continue  # Reconnect to same URL, client stays connected
 
@@ -4024,6 +4047,7 @@ class StreamManager:
                                     mark_discontinuity = True
                                     if overlap_trimmer is not None:
                                         overlap_trimmer.arm()
+                                        overlap_trim_cause = "silent reconnect"
                                     chunk_count_at_last_reconnect = chunk_count
                                     continue  # Reconnect outer loop, client stays connected
                                 else:
