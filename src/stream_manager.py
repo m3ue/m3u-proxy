@@ -566,6 +566,11 @@ class ShieldedUpstreamReader:
     async def _read(self) -> bytes:
         return await self._iterator.__anext__()
 
+    async def cancel_pending(self) -> None:
+        if self._pending is not None:
+            self._pending.cancel()
+            await asyncio.gather(self._pending, return_exceptions=True)
+
     @staticmethod
     def _consume_result(future: asyncio.Future) -> None:
         # Retrieve the outcome of an abandoned read so asyncio doesn't log
@@ -2173,9 +2178,23 @@ class StreamManager:
         )
 
     async def stream_continuous_direct(
-        self, stream_id: str, client_id: str, range_header: Optional[str] = None
+        self,
+        stream_id: str,
+        client_id: str,
+        range_header: Optional[str] = None,
+        *,
+        on_prefetch: Optional[Callable[[], None]] = None,
     ) -> StreamingResponse:
         info = self.streams.get(stream_id)
+        if (
+            on_prefetch is not None
+            and info is not None
+            and info.is_vod
+            and not self._is_qsv_owned_input(info)
+        ):
+            return await self._stream_continuous_direct_original(
+                stream_id, client_id, range_header, on_prefetch=on_prefetch
+            )
         if info is None or not self._is_qsv_owned_input(info):
             return await self._stream_continuous_direct_original(
                 stream_id, client_id, range_header
@@ -2333,6 +2352,7 @@ class StreamManager:
         range_header: Optional[str] = None,
         *,
         _input_request: Optional[_DirectInputRequest] = None,
+        on_prefetch: Optional[Callable[[], None]] = None,
     ) -> StreamingResponse:
         """
         Direct byte-for-byte proxy for continuous streams (.ts, .mp4, .mkv).
@@ -3632,6 +3652,14 @@ class StreamManager:
                         # upstream off instead of closing it, even when the ASGI
                         # disconnect monitor hasn't set it yet (or is disabled).
                         cancel_event.set()
+                        if (
+                            prefetching
+                            and stream_info.is_vod
+                            and not stream_info.is_live_continuous
+                            and isinstance(stream_iterator, ShieldedUpstreamReader)
+                        ):
+                            # VOD has no subscriber to inherit this read.
+                            await stream_iterator.cancel_pending()
                         raise
 
                     except GeneratorExit:
@@ -4325,8 +4353,17 @@ class StreamManager:
 
         # Consume first iteration to capture provider response headers
         # This is necessary to determine if we should return 206 or 200
+        prefetching = True
         try:
+            if on_prefetch is not None:
+                on_prefetch()
             first_chunk = await gen.__anext__()
+            prefetching = False
+        except asyncio.CancelledError:
+            if stream_info.is_vod and not stream_info.is_live_continuous:
+                await self.cleanup_client(client_id, connection_id)
+                self.connection_cancel_events.pop(connection_id, None)
+            raise
         except StopAsyncIteration:
             if provider_status_code == 416:
                 if provider_content_range:
