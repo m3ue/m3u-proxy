@@ -368,11 +368,13 @@ class DashProcessor:
     frequently URL *templates* (containing $Number$/$Time$/$RepresentationID$
     placeholders) rather than fully-resolved URLs, so they can't be rewritten
     into an opaque `?url=` query param the way HLS segments are. Instead this
-    rewrites only the manifest's BaseURL (inserting one if none exists) to
-    point at a proxy "directory" route. Per RFC 3986 relative-reference
+    rewrites every BaseURL, at each MPD/Period/AdaptationSet/Representation
+    level, to a proxy "directory" route for its fully resolved upstream URL
+    (and gives the MPD one if it has none). Per RFC 3986 relative-reference
     resolution, DASH clients resolve every relative SegmentTemplate/SegmentList
-    path against that BaseURL, so they end up requesting the proxy directly
-    without any per-segment rewriting being necessary.
+    path against that BaseURL, so they end up requesting the proxy directly.
+    Only references that would not resolve into the proxy (absolute,
+    root-relative or "../" ones) are rewritten individually.
     """
 
     def __init__(
@@ -450,7 +452,7 @@ class DashProcessor:
     def process_manifest(
         self, content: str, base_proxy_url: str, original_base_url: Optional[str] = None
     ) -> str:
-        """Parse MPD XML and rewrite BaseURL / absolute segment references."""
+        """Parse MPD XML and rewrite BaseURL and segment references."""
         try:
             manifest_base = original_base_url or self.original_url
             root = ET.fromstring(content)
@@ -467,42 +469,160 @@ class DashProcessor:
             if root.find(f".//{qn('ContentProtection')}") is not None:
                 self.is_encrypted = True
 
-            found_base_url = False
-            for base_elem in root.iter(qn("BaseURL")):
-                text = (base_elem.text or "").strip()
-                if not text:
-                    continue
-                absolute = urljoin(manifest_base, text)
-                if text.lower().startswith(("http://", "https://")):
-                    base_elem.text = self._rewrite_base(absolute, base_proxy_url)
-                else:
-                    base_elem.text = self._rewrite_base(absolute, base_proxy_url)
-                found_base_url = True
-
-            if not found_base_url:
-                # No BaseURL anywhere in the manifest - relative SegmentTemplate/
-                # SegmentList entries resolve against the manifest's own request
-                # URI per the DASH spec, so inject one pointing back at the proxy.
+            # Elements without a BaseURL of their own resolve against the MPD's.
+            # Without one that would be the proxy's manifest URL, so give the MPD
+            # one for the manifest's own location.
+            if not any(child.tag == qn("BaseURL") for child in root):
                 new_base = ET.Element(qn("BaseURL"))
-                new_base.text = self._rewrite_base(manifest_base, base_proxy_url)
+                new_base.text = manifest_base
                 root.insert(0, new_base)
 
-            # Absolute (fully-qualified) segment references bypass BaseURL
-            # resolution entirely, so rewrite those individually.
-            for tag in ("SegmentURL", "Initialization"):
-                for elem in root.iter(qn(tag)):
-                    for attr in ("media", "sourceURL", "index"):
-                        value = elem.get(attr)
-                        if value and value.lower().startswith(("http://", "https://")):
-                            elem.set(
-                                attr, self._rewrite_absolute_url(value, base_proxy_url)
-                            )
+            self._rewrite_level(root, [(manifest_base, None)], base_proxy_url, qn)
 
             xml_bytes = ET.tostring(root, encoding="unicode")
             return f'<?xml version="1.0" encoding="UTF-8"?>\n{xml_bytes}'
         except ET.ParseError as e:
             logger.error(f"Error processing DASH manifest: {e}")
             return content
+
+    # Levels that can carry their own BaseURL below the MPD, outermost first.
+    _BASE_LEVELS = ("Period", "AdaptationSet", "Representation")
+    _TEMPLATE_ATTRS = ("media", "initialization", "index", "bitstreamSwitching")
+
+    def _rewrite_level(
+        self,
+        elem: ET.Element,
+        parent_bases: List[tuple],
+        base_proxy_url: str,
+        qn: Callable[[str], str],
+    ) -> None:
+        """Rewrite one level's BaseURLs and segment references, then its children.
+
+        `parent_bases` are the upstream (url, serviceLocation) alternatives in
+        effect for this element. A relative BaseURL resolves against each of
+        them, so the proxy writes one absolute BaseURL per resulting choice and
+        no level depends on the player resolving against a proxy path.
+        """
+        bases = parent_bases
+        # An empty BaseURL is a relative reference to the parent's base, so it
+        # is rewritten like any other rather than left to resolve against the
+        # proxy's manifest URL.
+        own = [child for child in elem if child.tag == qn("BaseURL")]
+        if own:
+            bases = []
+            for base_elem in own:
+                text = (base_elem.text or "").strip()
+                location = base_elem.get("serviceLocation")
+                if urlparse(text).scheme:
+                    resolved = [(text, location)]
+                else:
+                    # With several parent hosts, the parent's location is what
+                    # tells the resulting choices apart.
+                    several = len(parent_bases) > 1
+                    resolved = [
+                        (
+                            urljoin(parent_url, text),
+                            (parent_location or location)
+                            if several
+                            else (location or parent_location),
+                        )
+                        for parent_url, parent_location in parent_bases
+                    ]
+                index = list(elem).index(base_elem)
+                elem.remove(base_elem)
+                for offset, (url, resolved_location) in enumerate(resolved):
+                    copy = ET.Element(base_elem.tag, dict(base_elem.attrib))
+                    if resolved_location and len(resolved) > 1:
+                        copy.set("serviceLocation", resolved_location)
+                    copy.text = self._rewrite_base(url, base_proxy_url)
+                    copy.tail = base_elem.tail
+                    elem.insert(index + offset, copy)
+                bases.extend(resolved)
+
+        self._rewrite_segment_refs(elem, bases[0][0], base_proxy_url, qn)
+
+        levels = {qn(tag) for tag in self._BASE_LEVELS}
+        for child in elem:
+            if child.tag in levels:
+                self._rewrite_level(child, bases, base_proxy_url, qn)
+
+    def _rewrite_segment_refs(
+        self,
+        elem: ET.Element,
+        upstream_base: str,
+        base_proxy_url: str,
+        qn: Callable[[str], str],
+    ) -> None:
+        """Route this level's segment references through the proxy where needed.
+
+        A plain relative reference already resolves against the rewritten
+        BaseURL and is left alone. An absolute one would send the player straight
+        to the provider. A root-relative or "../" one would resolve out of the
+        signed proxy path; it is rewritten when no deeper level sets its own
+        BaseURL, since those change what the player resolves it against.
+        """
+        # Empty BaseURLs don't change the base, so they don't count here either.
+        levels = {qn(tag) for tag in self._BASE_LEVELS}
+        nested_base = any(
+            descendant.tag == qn("BaseURL") and (descendant.text or "").strip()
+            for child in elem
+            if child.tag in levels
+            for descendant in child.iter()
+        )
+
+        def target(value: Optional[str]) -> Optional[str]:
+            if not value:
+                return None
+            if value.lower().startswith(("http://", "https://")):
+                return value
+            path = value.split("?", 1)[0]
+            if not nested_base and (path.startswith("/") or ".." in path.split("/")):
+                return urljoin(upstream_base, value)
+            return None
+
+        for template in elem.findall(qn("SegmentTemplate")):
+            for attr in self._TEMPLATE_ATTRS:
+                absolute = target(template.get(attr))
+                if absolute:
+                    template.set(attr, self._rewrite_template(absolute, base_proxy_url))
+
+        files = [
+            (child, attr)
+            for container in ("SegmentTemplate", "SegmentList", "SegmentBase")
+            for parent in elem.findall(qn(container))
+            for child in parent
+            for tag, attrs in (
+                ("Initialization", ("sourceURL",)),
+                ("RepresentationIndex", ("sourceURL",)),
+                ("SegmentURL", ("media", "index")),
+            )
+            if child.tag == qn(tag)
+            for attr in attrs
+        ]
+        for child, attr in files:
+            absolute = target(child.get(attr))
+            if absolute:
+                child.set(attr, self._rewrite_absolute_url(absolute, base_proxy_url))
+
+    def _rewrite_template(self, absolute_template: str, base_proxy_url: str) -> str:
+        """Rewrite an absolute SegmentTemplate URL onto a signed proxy base.
+
+        The player must still expand $Number$/$Time$/... and keep the query, so
+        only the directory before the first placeholder or query moves into the
+        signed base and the rest stays literal after it.
+        """
+        cut = len(absolute_template)
+        for marker in ("$", "?"):
+            position = absolute_template.find(marker)
+            if position != -1:
+                cut = min(cut, position)
+        parts = urlparse(absolute_template[:cut])
+        origin_length = len(f"{parts.scheme}://{parts.netloc}")
+        split = max(absolute_template.rfind("/", 0, cut) + 1, origin_length)
+        directory = absolute_template[:split]
+        if not directory.endswith("/"):
+            directory += "/"
+        return self._rewrite_base(directory, base_proxy_url) + absolute_template[split:]
 
 
 # Chunks (32 KB each) kept for a client of a shared direct stream that is reading
