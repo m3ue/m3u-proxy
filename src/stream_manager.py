@@ -620,6 +620,8 @@ class StreamManager:
         # Key: connection_id (unique per streaming request), Value: asyncio.Event that gets set when stream should stop
         # Changed from client_id to connection_id to fix race condition when clients make concurrent connections
         self.connection_cancel_events: Dict[str, asyncio.Event] = {}
+        # A seek can replace a paused range while it still has a write pending.
+        self._vod_writes: Dict[str, datetime] = {}  # connection_id -> write start
 
         # Direct stream broadcasting — shares one upstream connection across multiple clients.
         # For non-transcoded live streams, the first client ("primary") reads from the provider
@@ -684,13 +686,13 @@ class StreamManager:
         # Optimized HTTP clients with connection pooling
         # VOD Client: Handles Video On Demand streams with extended timeouts
         # - read: Tolerates upstream CDN stalls and re-buffering up to 5 minutes
-        # - write: Allows clients to pause content for up to 1 hour without losing session
+        # - write: Timeout for sending requests to the provider
         # - pool: Standard pool timeout to prevent connection exhaustion
         self.http_client = httpx.AsyncClient(
             timeout=httpx.Timeout(
                 connect=settings.DEFAULT_CONNECTION_TIMEOUT,  # Fail fast if upstream is down
                 read=settings.VOD_READ_TIMEOUT,  # Allow upstream stalls/CDN delays
-                write=settings.VOD_WRITE_TIMEOUT,  # Allow extended client pause periods
+                write=settings.VOD_WRITE_TIMEOUT,
                 pool=10.0,  # Standard pool timeout
             ),
             follow_redirects=True,
@@ -1262,6 +1264,9 @@ class StreamManager:
             client_info = self.clients[client_id]
             stream_id = client_info.stream_id
 
+            effective_conn_id = connection_id or client_info.active_connection_id
+            self._vod_writes.pop(effective_conn_id, None)
+
             # Check if this cleanup request is for the current active connection
             # If connection_id is provided but doesn't match, skip cleanup to prevent
             # race condition where an old connection cleans up a new one
@@ -1276,7 +1281,6 @@ class StreamManager:
                 return
 
             # Signal the streaming generator to stop
-            effective_conn_id = connection_id or client_info.active_connection_id
             if connection_id and connection_id in self.connection_cancel_events:
                 self.connection_cancel_events[connection_id].set()
                 logger.info(
@@ -4388,6 +4392,8 @@ class StreamManager:
         # chunks by generation, so they are never read ahead of it.
         if stream_info.is_vod or qsv_owned_input:
             body = generate_with_first_chunk()
+            if stream_info.is_vod and settings.VOD_PAUSE_GRACE_SECONDS > 0:
+                body = self._track_vod_pause(connection_id, body)
         else:
             body = self._relay_primary(connection_id, gen, first_chunk)
 
@@ -4397,6 +4403,20 @@ class StreamManager:
             media_type=content_type,
             headers=headers,
         )
+
+    async def _track_vod_pause(
+        self, connection_id: str, body: AsyncGenerator[bytes, None]
+    ) -> AsyncGenerator[bytes, None]:
+        # A paused player or a full playback buffer leaves this suspended at yield.
+        # Only that wait is recorded: a slow provider read doesn't earn the grace.
+        try:
+            async for chunk in body:
+                self._vod_writes[connection_id] = datetime.now(timezone.utc)
+                yield chunk
+                self._vod_writes.pop(connection_id, None)
+        finally:
+            self._vod_writes.pop(connection_id, None)
+            await body.aclose()
 
     async def stream_transcoded(
         self, stream_id: str, client_id: str, range_header: Optional[str] = None
@@ -6275,6 +6295,16 @@ class StreamManager:
             if (
                 current_time - client_info.last_access
             ).total_seconds() <= self.client_timeout:
+                continue
+
+            # Opted in with VOD_PAUSE_GRACE_SECONDS: a VOD player still holding
+            # an unread chunk is paused, not gone (see _track_vod_pause).
+            started = self._vod_writes.get(client_info.active_connection_id)
+            if (
+                started
+                and (current_time - started).total_seconds()
+                < settings.VOD_PAUSE_GRACE_SECONDS
+            ):
                 continue
 
             # Client has exceeded the inactive threshold. Before evicting,
