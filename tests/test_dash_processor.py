@@ -101,11 +101,16 @@ class TestDashProcessorBaseUrlRewriting:
         assert "http://proxy.com/dash/stream123/segment/cid-1/" in result
         assert "<BaseURL>" in result
 
-        token = result.split("/segment/cid-1/", 1)[1].split("/", 1)[0]
-        assert (
-            DashProcessor.verify_base(token, "stream123")
-            == "https://upstream.example.com/live/dash/"
-        )
+        bases = [
+            DashProcessor.verify_base(chunk.split("/", 1)[0], "stream123")
+            for chunk in result.split("/segment/cid-1/")[1:]
+        ]
+        # The Period's base, plus the MPD-level base injected for the manifest
+        # location that elements without a BaseURL fall back to.
+        assert bases == [
+            "https://upstream.example.com/live/",
+            "https://upstream.example.com/live/dash/",
+        ]
 
         # SegmentTemplate placeholders must survive untouched - they are
         # resolved client-side against the rewritten BaseURL.
