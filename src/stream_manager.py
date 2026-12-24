@@ -5977,15 +5977,19 @@ class StreamManager:
     ) -> Response:
         """Fetch an HLS content key (EXT-X-KEY / EXT-X-SESSION-KEY) for a player.
 
-        Read whole and returned byte for byte. Never cached and never logged:
-        neither the key nor its URL, which often carries a provider token.
+        Read whole and returned byte for byte, and never cached. Nothing here
+        logs the key or its URL, which often carries a provider token; the
+        httpx request log and the access log rely on LOG_ANONYMIZE for that,
+        as segment URLs do.
         """
+        # Like proxy_hls_segment, a stream this process doesn't hold (a sibling
+        # worker on the same port created it) is fetched without its headers.
+        # The signature already ties the URL to that stream.
+        headers = {}
         stream_info = self.streams.get(stream_id)
-        if stream_info is None:
-            raise HTTPException(status_code=404, detail="Stream not found")
-
-        headers = {"User-Agent": stream_info.user_agent}
-        headers.update(stream_info.headers)
+        if stream_info is not None:
+            headers["User-Agent"] = stream_info.user_agent
+            headers.update(stream_info.headers)
         body = bytearray()
         try:
             async with self.http_client.stream(

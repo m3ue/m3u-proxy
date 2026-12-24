@@ -336,3 +336,22 @@ class TestEndToEnd:
         assert child.status_code == 200
         assert child.headers["content-type"].startswith("application/vnd.apple.mpegurl")
         assert "/segment.ts?" in child.text
+
+    @pytest.mark.asyncio
+    async def test_key_for_a_stream_held_by_another_worker(self, proxy):
+        """Same as segments: fetched without stream headers, not refused, so a
+        sibling worker on the same port can still serve the key."""
+        _, client, routes, requests = proxy
+        routes["/live/key.bin"] = lambda r: httpx.Response(200, content=KEY_BYTES)
+        key = ORIGIN + "key.bin"
+        params = {
+            "client_id": "c",
+            "url": key,
+            "sig": _signed(key, ROLE_HLS_KEY, "elsewhere"),
+        }
+
+        resp = await client.get("/hls/elsewhere/key", params=params)
+
+        assert resp.status_code == 200
+        assert resp.content == KEY_BYTES
+        assert "authorization" not in requests[-1].headers
