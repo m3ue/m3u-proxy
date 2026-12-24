@@ -23,7 +23,7 @@ from urllib.parse import urlparse, urljoin, quote
 from datetime import datetime, timezone, timedelta
 from dataclasses import dataclass, field
 from fastapi import HTTPException
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 
 from config import settings
 from redis_config import shares_listener_with_workers
@@ -32,6 +32,7 @@ from ts_canonicalizer import TSCanonicalizer, TSCanonicalizationError
 from url_signing import (
     ROLE_DASH_BASE,
     ROLE_DASH_FILE,
+    ROLE_HLS_KEY,
     ROLE_HLS_SEGMENT,
     hls_playlist_role,
     sign_url,
@@ -205,6 +206,10 @@ class ProxyStats:
     failover_stats: Dict = field(default_factory=dict)
 
 
+# Upper bound for a relayed HLS key response (an AES-128 key is 16 bytes)
+MAX_HLS_KEY_BYTES = 64 * 1024
+
+
 class M3U8Processor:
     def __init__(
         self,
@@ -230,24 +235,40 @@ class M3U8Processor:
         try:
             playlist = m3u8.loads(content, uri=original_base_url or self.original_url)
 
-            # Handle both variant playlists (master) and media playlists
+            # Each URI is routed by the tag it came from, not by its file
+            # extension: a variant named "variant?channel=1" is still a playlist,
+            # and a key or I-frame playlist URI is never a media segment.
             if playlist.is_variant:
                 for variant in playlist.playlists:
-                    variant.uri = self._rewrite_url(
+                    variant.uri = self._playlist_url(
                         variant.absolute_uri, base_proxy_url
                     )
                 for media in playlist.media:
                     if media.uri:
-                        media.uri = self._rewrite_url(
+                        media.uri = self._playlist_url(
                             media.absolute_uri, base_proxy_url
                         )
+                for iframe in playlist.iframe_playlists:
+                    if iframe.uri:
+                        iframe.uri = self._playlist_url(
+                            iframe.absolute_uri, base_proxy_url
+                        )
+                self._rewrite_keys(playlist.session_keys, base_proxy_url)
             else:
-                # Track init_section objects we've already rewritten — the same
+                # Track init_section objects we've already rewritten. The same
                 # Initialization object is shared across all segments that follow
                 # an EXT-X-MAP declaration, so we must rewrite each one only once.
                 seen_init_sections = set()
                 for segment in playlist.segments:
-                    segment.uri = self._rewrite_url(
+                    # Kept from the extension-based rewrite: some providers list
+                    # child .m3u8 playlists as media entries, and those only play
+                    # when proxied as playlists.
+                    if segment.absolute_uri.split("?", 1)[0].lower().endswith(".m3u8"):
+                        segment.uri = self._playlist_url(
+                            segment.absolute_uri, base_proxy_url
+                        )
+                        continue
+                    segment.uri = self._segment_url(
                         segment.absolute_uri, base_proxy_url
                     )
                     init_section = getattr(segment, "init_section", None)
@@ -256,7 +277,7 @@ class M3U8Processor:
                         and getattr(init_section, "uri", None)
                         and id(init_section) not in seen_init_sections
                     ):
-                        init_section.uri = self._rewrite_url(
+                        init_section.uri = self._segment_url(
                             init_section.absolute_uri, base_proxy_url
                         )
                         seen_init_sections.add(id(init_section))
@@ -274,10 +295,13 @@ class M3U8Processor:
                         getattr(seg_map, "uri", None)
                         and id(seg_map) not in seen_init_sections
                     ):
-                        seg_map.uri = self._rewrite_url(
+                        seg_map.uri = self._segment_url(
                             seg_map.absolute_uri, base_proxy_url
                         )
                         seen_init_sections.add(id(seg_map))
+
+                # Segments share these Key objects, so each is rewritten once here.
+                self._rewrite_keys(playlist.keys, base_proxy_url)
 
             return playlist.dumps()
         except Exception as e:
@@ -298,28 +322,43 @@ class M3U8Processor:
             return "mp4"
         return "ts"
 
-    def _rewrite_url(self, original_url: str, base_proxy_url: str) -> str:
-        """Rewrites a URL to point to the proxy, encoding and signing the original URL."""
-        encoded_url = quote(original_url, safe="")
-        # Check path only — strip query params to handle URLs like *.m3u8?location=ABC123
-        path = original_url.split("?", 1)[0].lower()
-        if path.endswith(".m3u8"):
-            # For variant playlists, include parent stream ID
-            signature = sign_url(
-                original_url,
-                stream_id=self.stream_id,
-                role=hls_playlist_role(self.parent_stream_id),
-            )
-            parent_param = (
-                f"&parent={self.parent_stream_id}" if self.parent_stream_id else ""
-            )
-            return f"{base_proxy_url}/playlist.m3u8?url={encoded_url}&client_id={self.client_id}{parent_param}&sig={signature}"
+    def _rewrite_keys(self, keys, base_proxy_url: str) -> None:
+        """Route EXT-X-KEY / EXT-X-SESSION-KEY URIs through the signed key route.
 
-        kind = self._segment_kind(original_url)
-        signature = sign_url(
-            original_url, stream_id=self.stream_id, role=ROLE_HLS_SEGMENT
+        Only http(s) keys are fetched by the player itself. Others, such as
+        FairPlay's skd:// or a data: URI, are left for the player's own handling.
+        """
+        for key in keys:
+            if not key or not key.uri:
+                continue
+            absolute = key.absolute_uri
+            if urlparse(absolute).scheme.lower() not in ("http", "https"):
+                continue
+            key.uri = self._signed_url(f"{base_proxy_url}/key", absolute, ROLE_HLS_KEY)
+
+    def _playlist_url(self, original_url: str, base_proxy_url: str) -> str:
+        """Proxy URL for a child playlist (variant, rendition or I-frame)."""
+        # The signature covers `parent` through the role.
+        return self._signed_url(
+            f"{base_proxy_url}/playlist.m3u8",
+            original_url,
+            hls_playlist_role(self.parent_stream_id),
+            extra=f"&parent={self.parent_stream_id}" if self.parent_stream_id else "",
         )
-        return f"{base_proxy_url}/segment.{kind}?url={encoded_url}&client_id={self.client_id}&sig={signature}"
+
+    def _segment_url(self, original_url: str, base_proxy_url: str) -> str:
+        """Proxy URL for a media segment or EXT-X-MAP initialization section."""
+        kind = self._segment_kind(original_url)
+        return self._signed_url(
+            f"{base_proxy_url}/segment.{kind}", original_url, ROLE_HLS_SEGMENT
+        )
+
+    def _signed_url(
+        self, route: str, original_url: str, role: str, extra: str = ""
+    ) -> str:
+        encoded_url = quote(original_url, safe="")
+        signature = sign_url(original_url, stream_id=self.stream_id, role=role)
+        return f"{route}?url={encoded_url}&client_id={self.client_id}{extra}&sig={signature}"
 
 
 class DashProcessor:
@@ -391,7 +430,7 @@ class DashProcessor:
     def _rewrite_absolute_url(self, absolute_url: str, base_proxy_url: str) -> str:
         # Fully-qualified SegmentList <SegmentURL> entries are explicit URIs the
         # player fetches verbatim - exactly like an HLS segment line - so this
-        # is byte-for-byte the HLS rewrite (M3U8Processor._rewrite_url):
+        # is byte-for-byte the HLS rewrite (M3U8Processor._signed_url):
         # ?url=<encoded>&client_id=<id>&sig=<signature>.
         encoded_url = quote(absolute_url, safe="")
         signature = sign_url(
@@ -5926,6 +5965,65 @@ class StreamManager:
             media_type=media_type,
             headers={
                 "Cache-Control": "no-cache",
+                "Access-Control-Allow-Origin": "*",
+                "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
+                "Access-Control-Allow-Headers": "*",
+                "Access-Control-Expose-Headers": "*",
+            },
+        )
+
+    async def proxy_hls_key(
+        self, stream_id: str, client_id: str, key_url: str
+    ) -> Response:
+        """Fetch an HLS content key (EXT-X-KEY / EXT-X-SESSION-KEY) for a player.
+
+        Read whole and returned byte for byte, and never cached. Nothing here
+        logs the key or its URL, which often carries a provider token; the
+        httpx request log and the access log rely on LOG_ANONYMIZE for that,
+        as segment URLs do.
+        """
+        # Like proxy_hls_segment, a stream this process doesn't hold (a sibling
+        # worker on the same port created it) is fetched without its headers.
+        # The signature already ties the URL to that stream.
+        headers = {}
+        stream_info = self.streams.get(stream_id)
+        if stream_info is not None:
+            headers["User-Agent"] = stream_info.user_agent
+            headers.update(stream_info.headers)
+        body = bytearray()
+        try:
+            async with self.http_client.stream(
+                "GET", key_url, headers=headers, follow_redirects=True
+            ) as response:
+                if response.status_code >= 400:
+                    logger.warning(
+                        f"HLS key request for stream {stream_id} failed with {response.status_code}"
+                    )
+                    # Pass auth and not-found errors through; the player can't
+                    # act on the provider's server errors.
+                    status = response.status_code if response.status_code < 500 else 502
+                    raise HTTPException(status_code=status, detail="Key unavailable")
+                async for chunk in response.aiter_bytes():
+                    body += chunk
+                    # An AES-128 key is 16 bytes; refuse to relay anything large.
+                    if len(body) > MAX_HLS_KEY_BYTES:
+                        raise HTTPException(
+                            status_code=502, detail="Key response too large"
+                        )
+        except httpx.HTTPError as e:
+            logger.warning(
+                f"HLS key request for stream {stream_id} failed: {type(e).__name__}"
+            )
+            raise HTTPException(status_code=502, detail="Key unavailable")
+
+        if client_id in self.clients:
+            self.clients[client_id].last_access = datetime.now(timezone.utc)
+
+        return Response(
+            content=bytes(body),
+            media_type="application/octet-stream",
+            headers={
+                "Cache-Control": "no-store",
                 "Access-Control-Allow-Origin": "*",
                 "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
                 "Access-Control-Allow-Headers": "*",

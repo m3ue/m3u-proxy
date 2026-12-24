@@ -43,6 +43,7 @@ def _signing_key() -> bytes:
 # Route families a signature is valid for. A signature issued for one family
 # is rejected by the others.
 ROLE_HLS_SEGMENT = "hls-segment"
+ROLE_HLS_KEY = "hls-key"
 ROLE_DASH_FILE = "dash-file"
 ROLE_DASH_BASE = "dash-base"
 
