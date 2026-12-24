@@ -10,7 +10,7 @@ import hashlib
 import subprocess
 import uuid
 from urllib.parse import unquote, urlparse, urljoin
-from typing import Optional, List, Dict, Literal
+from typing import Callable, Optional, List, Dict, Literal
 from pydantic import BaseModel, field_validator
 from datetime import datetime, timezone
 import os
@@ -1719,8 +1719,12 @@ async def get_dash_file(
 
 
 def _start_disconnect_monitor(
-    request: Request, client_id: str, sm: StreamManager
-) -> None:
+    request: Request,
+    client_id: str,
+    sm: StreamManager,
+    *,
+    cancel_open: Optional[Callable[[], bool]] = None,
+) -> Optional[asyncio.Task]:
     """Start a background task that detects ASGI client disconnect and sets cancel_event.
 
     When a client disconnects, the ASGI receive channel delivers an
@@ -1765,6 +1769,10 @@ def _start_disconnect_monitor(
                         )
                         cancel_event.set()
 
+                    if cancel_open is not None and cancel_open():
+                        # The interrupted first read owns cleanup for this connection.
+                        return
+
                     # If this client was the primary reader for a broadcast
                     # stream, signal subscribers immediately so they can
                     # promote without waiting for the generator's post-loop
@@ -1798,7 +1806,7 @@ def _start_disconnect_monitor(
             if not cancel_event.is_set():
                 cancel_event.set()
 
-    asyncio.create_task(_monitor())
+    return asyncio.create_task(_monitor())
 
 
 @app.get("/stream/{stream_id}")
@@ -1945,6 +1953,52 @@ async def get_direct_stream(
 
             return response
         else:
+            if (
+                stream_info.is_vod
+                and not stream_info.is_live_continuous
+                and not stream_manager._is_qsv_owned_input(stream_info)
+                and not settings.DISABLE_ASGI_DISCONNECT_MONITOR
+            ):
+                # Bind the monitor before the first read. A seek may replace the
+                # active connection while this request is waiting for headers.
+                watcher = None
+                disconnected = False
+
+                def monitor():
+                    nonlocal watcher
+                    setup = asyncio.current_task()
+
+                    def cancel_open():
+                        nonlocal disconnected
+                        disconnected = setup is not None and setup.cancel()
+                        return disconnected
+
+                    watcher = _start_disconnect_monitor(
+                        request, client_id, stream_manager, cancel_open=cancel_open
+                    )
+
+                opening = asyncio.create_task(
+                    stream_manager.stream_continuous_direct(
+                        stream_id,
+                        client_id,
+                        range_header=range_header,
+                        on_prefetch=monitor,
+                    )
+                )
+                try:
+                    return await opening
+                except asyncio.CancelledError:
+                    caller = asyncio.current_task()
+                    if not disconnected or (caller is not None and caller.cancelling()):
+                        raise
+                    return Response(status_code=499)
+                finally:
+                    if watcher is not None and (
+                        opening.cancelled() or opening.exception() is not None
+                    ):
+                        watcher.cancel()
+                        await asyncio.gather(watcher, return_exceptions=True)
+
             # Use direct proxy for continuous streams
             # This provides true byte-for-byte proxying with per-client connections
             response = await stream_manager.stream_continuous_direct(
