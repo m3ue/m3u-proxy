@@ -246,8 +246,14 @@ ROOT_PATH=/m3u-proxy
 # Leave unset or empty to disable authentication
 API_TOKEN=your_secret_token_here
 
-# Client timeout (seconds)
+# Client timeout (seconds, default: 10)
 CLIENT_TIMEOUT=300
+
+# How long idle cleanup keeps a direct VOD player that has stopped reading,
+# because it's paused or its buffer is full (seconds). Off by default (0).
+# Try 300-600 if players restart a range after a pause. A disconnect still
+# releases the player right away.
+VOD_PAUSE_GRACE_SECONDS=0
 
 # Cleanup interval (seconds)
 CLEANUP_INTERVAL=60

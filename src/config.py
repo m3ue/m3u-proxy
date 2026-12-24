@@ -48,7 +48,8 @@ class Settings(BaseSettings):
     # VOD (Video On Demand) timeout - allows clients to pause content for extended periods
     # 5 minutes - allows upstream CDN stalls/re-buffering
     VOD_READ_TIMEOUT: float = 3600.0
-    # 1 hour - allows client pause without losing session
+    # Write timeout for requests to the VOD provider. It doesn't cover a paused
+    # player: see VOD_PAUSE_GRACE_SECONDS.
     VOD_WRITE_TIMEOUT: float = 3600.0
     # Live TV timeout - emphasizes keeping connection alive during client buffering
     # 30 minutes - safety net while supporting client backpressure
@@ -228,6 +229,11 @@ class Settings(BaseSettings):
     # byte-resume reconnect quickly — most players give up on a silent
     # connection well before the live-tuned 15s grace period elapses.
     VOD_CHUNK_TIMEOUT_SECONDS: float = 5.0
+
+    # How long (seconds) idle cleanup keeps a direct VOD player that has stopped
+    # reading, because it's paused or its buffer is full. A disconnect still
+    # releases it right away. 0 disables this.
+    VOD_PAUSE_GRACE_SECONDS: float = 0.0
 
     # How long (seconds) a subscriber promoted to primary waits for the departing
     # primary to hand off its upstream connection before opening a new one. A new
