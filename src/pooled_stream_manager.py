@@ -20,25 +20,31 @@ import tempfile
 # Claims a shared stream's Redis entry for this worker, in one step so two workers
 # can't both pass a "nobody owns it" check and start a producer each. The claim
 # succeeds when the entry is unowned, already ours, or still held by the owner the
-# caller found dead (ARGV[2]); any other owner took it in the meantime.
-# KEYS[1] = stream entry, ARGV = [worker_id, dead_owner or "", now]
+# caller found dead (ARGV[2]); any other owner took it in the meantime. Each claim
+# stores a fresh token, so its release can't remove a later claim.
+# KEYS[1] = stream entry, ARGV = [worker_id, dead_owner or "", now, claim token]
 _CLAIM_STREAM_SCRIPT = """
 local owner = redis.call('HGET', KEYS[1], 'owner')
 if owner and owner ~= ARGV[1] and owner ~= ARGV[2] then
   return 0
 end
 redis.call('DEL', KEYS[1])
-redis.call('HSET', KEYS[1], 'owner', ARGV[1], 'status', 'starting',
-  'created_at', ARGV[3], 'last_access', ARGV[3])
+redis.call('HSET', KEYS[1], 'owner', ARGV[1], 'claim', ARGV[4],
+  'status', 'starting', 'created_at', ARGV[3], 'last_access', ARGV[3])
 return 1
 """
 
-# Deletes a stream entry only while the given worker still owns it, so a worker
-# tearing down its old copy (or cleaning up after a dead worker) can't delete an
-# entry another worker has since claimed.
-# KEYS[1] = stream entry, KEYS[2] = that owner's stream set, ARGV[1] = owner
+# Deletes a stream entry only while it still belongs to the given owner and, when
+# ARGV[2] is set, to that claim. A teardown that finishes after a new producer has
+# claimed the same key (on this worker or another) leaves the new entry alone.
+# KEYS[1] = stream entry, KEYS[2] = that owner's stream set,
+# ARGV = [owner, claim token or ""]
 _RELEASE_STREAM_SCRIPT = """
-if redis.call('HGET', KEYS[1], 'owner') == ARGV[1] then
+local owner = redis.call('HGET', KEYS[1], 'owner')
+if owner == ARGV[1] then
+  if ARGV[2] ~= '' and redis.call('HGET', KEYS[1], 'claim') ~= ARGV[2] then
+    return 0
+  end
   redis.call('DEL', KEYS[1])
 end
 redis.call('SREM', KEYS[2], KEYS[1])
@@ -182,6 +188,8 @@ class SharedTranscodingProcess:
         # the process will fall back to the system tempdir.
         self.hls_base_dir = hls_base_dir
         self.process: Optional[asyncio.subprocess.Process] = None
+        # Token of this process's Redis claim, set by the pooled manager
+        self.redis_claim: Optional[str] = None
         self.clients: Dict[str, float] = {}  # client_id -> last_access_time
         self.created_at = time.time()
         self.last_access = time.time()
@@ -1131,7 +1139,7 @@ class PooledStreamManager:
         # Close Redis connection
         if self.redis_client:
             await self._cleanup_worker_streams()
-            await self.redis_client.close()
+            await self.redis_client.aclose()
 
         logger.info("Pooled stream manager stopped")
 
@@ -1223,16 +1231,26 @@ class PooledStreamManager:
                     {"reason": "transcoding_cleanup", "stream_key": stream_key},
                 )
 
-            # Clean up the mapping
-            if stream_key in self.stream_key_to_id:
-                del self.stream_key_to_id[stream_key]
+            # Clean up the mapping, unless a new producer took the key meanwhile
+            if stream_key not in self.shared_processes:
+                self.stream_key_to_id.pop(stream_key, None)
 
             # Update Redis
             if self.redis_client:
-                await self._release_redis_stream(f"stream:{stream_key}")
+                await self._release_redis_stream(
+                    f"stream:{stream_key}", claim=process.redis_claim
+                )
 
-    async def _release_redis_stream(self, redis_key: str, owner: Optional[str] = None):
-        """Drop a stream entry if `owner` (default: this worker) still owns it."""
+    async def _release_redis_stream(
+        self,
+        redis_key: str,
+        owner: Optional[str] = None,
+        claim: Optional[str] = None,
+    ):
+        """Drop a stream entry if `owner` (default: this worker) still owns it.
+
+        With `claim`, only that claim's entry is dropped, not a newer one.
+        """
         owner = owner or self.worker_id
         await self.redis_client.eval(
             _RELEASE_STREAM_SCRIPT,
@@ -1240,6 +1258,7 @@ class PooledStreamManager:
             redis_key,
             f"worker:{owner}:streams",
             owner,
+            claim or "",
         )
 
     async def _cleanup_stale_redis_streams(self):
@@ -1465,20 +1484,27 @@ class PooledStreamManager:
         # of starting a second FFmpeg that would overwrite the first in
         # shared_processes and be left running untracked.
         async with self._acquisition_lock(stream_key):
-            return await self._acquire_shared_stream(
-                stream_key,
-                url,
-                profile,
-                ffmpeg_args,
-                client_id,
-                user_agent=user_agent,
-                headers=headers,
-                metadata=metadata,
-                stream_id=stream_id,
-                resolver_type=resolver_type,
-                resolver_args=resolver_args,
-                resolver_cookies_path=resolver_cookies_path,
-            )
+            try:
+                return await self._acquire_shared_stream(
+                    stream_key,
+                    url,
+                    profile,
+                    ffmpeg_args,
+                    client_id,
+                    user_agent=user_agent,
+                    headers=headers,
+                    metadata=metadata,
+                    stream_id=stream_id,
+                    resolver_type=resolver_type,
+                    resolver_args=resolver_args,
+                    resolver_cookies_path=resolver_cookies_path,
+                )
+            except BaseException:
+                # No local producer (another worker has it, or the start
+                # failed), so drop the mapping set above.
+                if stream_key not in self.shared_processes:
+                    self.stream_key_to_id.pop(stream_key, None)
+                raise
 
     @contextlib.asynccontextmanager
     async def _acquisition_lock(self, stream_key: str) -> AsyncIterator[None]:
@@ -1539,7 +1565,7 @@ class PooledStreamManager:
 
         # If sharing enabled, claim the stream in Redis before starting anything,
         # so a worker racing this one (or one that saw no entry yet) backs off.
-        claimed = False
+        claim: Optional[str] = None
         if self.enable_sharing and self.redis_client:
             redis_key = f"stream:{stream_key}"
             stream_data = await self.redis_client.hgetall(redis_key) or {}
@@ -1554,15 +1580,15 @@ class PooledStreamManager:
                     raise ConnectionAbortedError(f"Stream is on another worker {owner}")
                 dead_owner = owner
 
-            claimed = bool(
-                await self.redis_client.eval(
-                    _CLAIM_STREAM_SCRIPT,
-                    1,
-                    redis_key,
-                    self.worker_id,
-                    dead_owner,
-                    time.time(),
-                )
+            claim = uuid.uuid4().hex
+            claimed = await self.redis_client.eval(
+                _CLAIM_STREAM_SCRIPT,
+                1,
+                redis_key,
+                self.worker_id,
+                dead_owner,
+                time.time(),
+                claim,
             )
             if not claimed:
                 logger.info(
@@ -1587,6 +1613,7 @@ class PooledStreamManager:
             resolver_args=resolver_args,
             resolver_cookies_path=resolver_cookies_path,
         )
+        process.redis_claim = claim
 
         try:
             started = await process.start_process()
@@ -1594,13 +1621,11 @@ class PooledStreamManager:
             # Cancelled (the viewer left) or crashed mid-start: the process was
             # never registered, so nothing else would ever stop it. Shielded so
             # a second cancel can't interrupt the cleanup itself.
-            await asyncio.shield(
-                self._discard_unregistered(process, stream_key, claimed)
-            )
+            await asyncio.shield(self._discard_unregistered(process, stream_key))
             raise
 
         if not started or self._stopped:
-            await self._discard_unregistered(process, stream_key, claimed)
+            await self._discard_unregistered(process, stream_key)
             reason = "manager stopped" if started else "failed to start"
             raise Exception(f"Transcoding process for stream {stream_key} {reason}")
 
@@ -1632,15 +1657,17 @@ class PooledStreamManager:
         return stream_key, process
 
     async def _discard_unregistered(
-        self, process: SharedTranscodingProcess, stream_key: str, claimed: bool
+        self, process: SharedTranscodingProcess, stream_key: str
     ):
         """Stop a producer that never made it into shared_processes."""
         try:
             await process.cleanup()
         finally:
-            if claimed and self.redis_client:
+            if process.redis_claim and self.redis_client:
                 try:
-                    await self._release_redis_stream(f"stream:{stream_key}")
+                    await self._release_redis_stream(
+                        f"stream:{stream_key}", claim=process.redis_claim
+                    )
                 except Exception as e:
                     logger.warning(
                         f"Error releasing Redis claim for stream {stream_key}: {e}"
@@ -1720,12 +1747,16 @@ class PooledStreamManager:
         await process.cleanup()
 
         # Mirror the auxiliary cleanup that _cleanup_local_process does so the
-        # state stays consistent regardless of which path called us.
-        if stream_key in self.stream_key_to_id:
-            del self.stream_key_to_id[stream_key]
+        # state stays consistent regardless of which path called us. The claim
+        # token keeps this from deleting a producer started at the same key
+        # while the process above was shutting down.
+        if stream_key not in self.shared_processes:
+            self.stream_key_to_id.pop(stream_key, None)
         if self.redis_client:
             try:
-                await self._release_redis_stream(f"stream:{stream_key}")
+                await self._release_redis_stream(
+                    f"stream:{stream_key}", claim=process.redis_claim
+                )
             except Exception as e:
                 logger.warning(
                     f"Error cleaning up Redis state for stream {stream_key}: {e}"

@@ -281,3 +281,68 @@ async def test_failed_start_releases_redis_claim(monkeypatch, redis_server):
         assert await a.redis_client.smembers("worker:worker-a:streams") == set()
     finally:
         await a.stop()
+
+
+@requires_fakeredis
+@pytest.mark.asyncio
+@pytest.mark.parametrize("teardown", ["force_stop_stream", "_cleanup_local_process"])
+async def test_slow_teardown_keeps_a_new_claim_at_the_same_key(
+    starts, redis_server, teardown
+):
+    a = await _worker(redis_server, "worker-a")
+    try:
+        key, old = await a.get_or_create_shared_stream(
+            url=URL, profile="custom", ffmpeg_args=ARGS, client_id="c1", stream_id="s1"
+        )
+        redis_key = f"stream:{key}"
+
+        # Hold the old process's shutdown open, as a slow FFmpeg exit would.
+        release = asyncio.Event()
+        real_cleanup = old.cleanup
+
+        async def slow_cleanup():
+            await release.wait()
+            await real_cleanup()
+
+        old.cleanup = slow_cleanup
+        task = asyncio.create_task(getattr(a, teardown)(key))
+        while key in a.shared_processes:
+            await asyncio.sleep(0.01)
+
+        # A failover client starts a new producer at the same key meanwhile.
+        _, new = await a.get_or_create_shared_stream(
+            url=URL, profile="custom", ffmpeg_args=ARGS, client_id="c2", stream_id="s1"
+        )
+        assert new is not old and new.redis_claim != old.redis_claim
+
+        release.set()
+        await task
+
+        entry = await a.redis_client.hgetall(redis_key)
+        assert entry["owner"] == "worker-a"
+        assert entry["claim"] == new.redis_claim
+        assert redis_key in await a.redis_client.smembers("worker:worker-a:streams")
+        assert a.stream_key_to_id[key] == "s1"
+    finally:
+        await a.stop()
+
+
+@requires_fakeredis
+@pytest.mark.asyncio
+async def test_lost_claim_drops_the_stream_mapping(starts, redis_server):
+    a = await _worker(redis_server, "worker-a")
+    b = await _worker(redis_server, "worker-b")
+    try:
+        key, _ = await _acquire(a, "c1")
+        with pytest.raises(ConnectionAbortedError):
+            await b.get_or_create_shared_stream(
+                url=URL,
+                profile="custom",
+                ffmpeg_args=ARGS,
+                client_id="c2",
+                stream_id="s1",
+            )
+        assert key not in b.stream_key_to_id
+    finally:
+        await a.stop()
+        await b.stop()
