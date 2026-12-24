@@ -191,6 +191,7 @@ class SharedTranscodingProcess:
         # Token of this process's Redis claim, set by the pooled manager
         self.redis_claim: Optional[str] = None
         self.clients: Dict[str, float] = {}  # client_id -> last_access_time
+        self.cleanup_token: Optional[object] = None
         self.created_at = time.time()
         self.last_access = time.time()
         self.total_bytes_served = 0
@@ -1713,8 +1714,13 @@ class PooledStreamManager:
                 # immediately kill the transcoding process. Fall back to 1s if
                 # the setting isn't available.
                 grace = int(getattr(settings, "SHARED_STREAM_GRACE", 1))
+                # A later disconnect starts a new grace period, even for the same key.
+                token = object()
+                process.cleanup_token = token
                 asyncio.create_task(
-                    self._delayed_cleanup_if_empty(stream_key, grace_period=grace)
+                    self._delayed_cleanup_if_empty(
+                        stream_key, token, grace_period=grace
+                    )
                 )
 
     async def force_stop_stream(self, stream_key: str):
@@ -1765,7 +1771,9 @@ class PooledStreamManager:
         logger.info(f"Stream {stream_key} force stopped, FFmpeg process terminated")
         return True
 
-    async def _delayed_cleanup_if_empty(self, stream_key: str, grace_period: int = 10):
+    async def _delayed_cleanup_if_empty(
+        self, stream_key: str, token: object, grace_period: int = 10
+    ):
         """
         Clean up a stream after a grace period if it still has no clients.
         This prevents immediate termination on brief disconnects while ensuring
@@ -1773,10 +1781,9 @@ class PooledStreamManager:
         """
         await asyncio.sleep(grace_period)
 
-        if stream_key not in self.shared_processes:
-            return  # Already cleaned up
-
-        process = self.shared_processes[stream_key]
+        process = self.shared_processes.get(stream_key)
+        if process is None or process.cleanup_token is not token:
+            return  # Already cleaned up, replaced, or on a newer grace period
 
         # Check if clients reconnected during grace period
         if not process.clients:
