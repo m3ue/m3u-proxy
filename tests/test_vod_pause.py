@@ -19,7 +19,7 @@ CHUNKS = [b"a" * 32768, b"b" * 32768, b"c" * 32768]
 async def manager(monkeypatch):
     monkeypatch.setattr(settings, "CLIENT_TIMEOUT", 10)
     monkeypatch.setattr(settings, "LIVE_CHUNK_TIMEOUT_SECONDS", 15)
-    monkeypatch.setattr(settings, "VOD_WRITE_TIMEOUT", 300)
+    monkeypatch.setattr(settings, "VOD_PAUSE_GRACE_SECONDS", 300)
     manager = StreamManager(enable_pooling=False)
     await manager.http_client.aclose()
     await manager.live_stream_client.aclose()
@@ -89,6 +89,21 @@ async def test_an_abandoned_response_still_expires(manager, url, seconds):
     await sweep_after(manager, seconds)
 
     assert cancelled.is_set()
+    assert "player" not in manager.clients
+    await response.body_iterator.aclose()
+
+
+@pytest.mark.asyncio
+async def test_a_paused_player_is_dropped_when_grace_is_off(manager, monkeypatch):
+    monkeypatch.setattr(settings, "VOD_PAUSE_GRACE_SECONDS", 0)
+    set_provider(manager, lambda request: httpx.Response(200, content=b"".join(CHUNKS)))
+    sid = await manager.get_or_create_stream(MOVIE)
+    response = await manager.stream_continuous_direct(sid, "player")
+    assert await anext(response.body_iterator) == CHUNKS[0]
+    assert not manager._vod_writes
+
+    await sweep_after(manager, 30)
+
     assert "player" not in manager.clients
     await response.body_iterator.aclose()
 

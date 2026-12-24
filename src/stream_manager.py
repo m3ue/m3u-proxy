@@ -686,13 +686,13 @@ class StreamManager:
         # Optimized HTTP clients with connection pooling
         # VOD Client: Handles Video On Demand streams with extended timeouts
         # - read: Tolerates upstream CDN stalls and re-buffering up to 5 minutes
-        # - write: Allows clients to pause content for up to 1 hour without losing session
+        # - write: Timeout for sending requests to the provider
         # - pool: Standard pool timeout to prevent connection exhaustion
         self.http_client = httpx.AsyncClient(
             timeout=httpx.Timeout(
                 connect=settings.DEFAULT_CONNECTION_TIMEOUT,  # Fail fast if upstream is down
                 read=settings.VOD_READ_TIMEOUT,  # Allow upstream stalls/CDN delays
-                write=settings.VOD_WRITE_TIMEOUT,  # Allow extended client pause periods
+                write=settings.VOD_WRITE_TIMEOUT,
                 pool=10.0,  # Standard pool timeout
             ),
             follow_redirects=True,
@@ -3118,16 +3118,7 @@ class StreamManager:
                                 mark_discontinuity = False
                             # Broadcast before yielding (see _promoted_primary_generate).
                             self._broadcast_chunk_to_subscribers(stream_id, chunk)
-                            if stream_info.is_vod:
-                                self._vod_writes[connection_id] = datetime.now(
-                                    timezone.utc
-                                )
-                                try:
-                                    yield chunk
-                                finally:
-                                    self._vod_writes.pop(connection_id, None)
-                            else:
-                                yield chunk
+                            yield chunk
                             if overlap_trimmer is not None:
                                 overlap_trimmer.record(chunk)
                             bytes_served += len(chunk)
@@ -4401,6 +4392,8 @@ class StreamManager:
         # chunks by generation, so they are never read ahead of it.
         if stream_info.is_vod or qsv_owned_input:
             body = generate_with_first_chunk()
+            if stream_info.is_vod and settings.VOD_PAUSE_GRACE_SECONDS > 0:
+                body = self._track_vod_pause(connection_id, body)
         else:
             body = self._relay_primary(connection_id, gen, first_chunk)
 
@@ -4410,6 +4403,20 @@ class StreamManager:
             media_type=content_type,
             headers=headers,
         )
+
+    async def _track_vod_pause(
+        self, connection_id: str, body: AsyncGenerator[bytes, None]
+    ) -> AsyncGenerator[bytes, None]:
+        # A paused player or a full playback buffer leaves this suspended at yield.
+        # Only that wait is recorded: a slow provider read doesn't earn the grace.
+        try:
+            async for chunk in body:
+                self._vod_writes[connection_id] = datetime.now(timezone.utc)
+                yield chunk
+                self._vod_writes.pop(connection_id, None)
+        finally:
+            self._vod_writes.pop(connection_id, None)
+            await body.aclose()
 
     async def stream_transcoded(
         self, stream_id: str, client_id: str, range_header: Optional[str] = None
@@ -6290,14 +6297,13 @@ class StreamManager:
             ).total_seconds() <= self.client_timeout:
                 continue
 
-            # A paused player or a full playback buffer can leave the generator
-            # suspended at yield. Give that write time to finish. While reading
-            # upstream or between ranges there's no pending write to protect.
+            # Opted in with VOD_PAUSE_GRACE_SECONDS: a VOD player still holding
+            # an unread chunk is paused, not gone (see _track_vod_pause).
             started = self._vod_writes.get(client_info.active_connection_id)
             if (
                 started
                 and (current_time - started).total_seconds()
-                < settings.VOD_WRITE_TIMEOUT
+                < settings.VOD_PAUSE_GRACE_SECONDS
             ):
                 continue
 
