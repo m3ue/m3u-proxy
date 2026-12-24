@@ -28,6 +28,7 @@ from hwaccel import hw_accel
 from broadcast_manager import BroadcastManager, BroadcastConfig
 from url_signing import (
     ROLE_DASH_FILE,
+    ROLE_HLS_KEY,
     ROLE_HLS_SEGMENT,
     hls_playlist_role,
     verify_url,
@@ -1505,6 +1506,23 @@ async def get_hls_segment_mp4(
 ):
     """Proxy fMP4 HLS init segment (EXT-X-MAP) or .mp4 segment file."""
     return await get_hls_segment(stream_id, request, client_id, url, sig)
+
+
+@app.get("/hls/{stream_id}/key")
+async def get_hls_key(
+    stream_id: str,
+    client_id: str = Query(..., description="Client ID"),
+    url: str = Query(..., description="The key URL to proxy"),
+    sig: Optional[str] = Query(
+        None, description="Signature from the rewritten playlist"
+    ),
+):
+    """Proxy an HLS content key (EXT-X-KEY / EXT-X-SESSION-KEY URI)."""
+    # Key links carry their own signature role, so a segment or playlist
+    # signature can't be replayed here (or a key link on those routes).
+    if not verify_url(url, sig, stream_id=stream_id, role=ROLE_HLS_KEY):
+        raise HTTPException(status_code=403, detail="Invalid key signature")
+    return await stream_manager.proxy_hls_key(stream_id, client_id, url)
 
 
 @app.get("/dash/{stream_id}/manifest.mpd")
