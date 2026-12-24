@@ -20,19 +20,13 @@ else
     exit 1
 fi
 
-# Reviewed exceptions for the test dependencies only, each with its tracking issue.
-# Never add one for the runtime dependencies: those ship in the image.
-# - PYSEC-2026-1845 (GHSA-6w46-j5rx-g56g): pytest <9.0.3 tmpdir handling. Test-only,
-#   never in the runtime image, and needs local access. The fix is blocked on the
-#   httpx 0.28 upgrade; remove this once #92 lands.
-TEST_EXCEPTIONS=(
-    --ignore-vuln PYSEC-2026-1845
-)
-
 echo "Auditing runtime dependencies (shipped in the image)..."
 "$PIP_AUDIT" -r requirements.txt --skip-editable
 
 echo "Auditing test dependencies..."
-"$PIP_AUDIT" -r requirements-dev.txt --skip-editable "${TEST_EXCEPTIONS[@]}"
+# No exceptions. If one is ever unavoidable, add `--ignore-vuln <id>` here for a
+# test-only dependency, with a comment naming its tracking issue. Never for the
+# runtime dependencies above: those ship in the image.
+"$PIP_AUDIT" -r requirements-dev.txt --skip-editable
 
 echo "Done."
