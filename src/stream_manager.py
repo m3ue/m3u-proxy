@@ -141,6 +141,9 @@ class StreamInfo:
     # Metadata the failover resolver returned with its URL, merged into metadata once the
     # switch to that URL takes effect (see _apply_failover_metadata)
     pending_failover_metadata: Optional[Dict[str, Any]] = None
+    # The live URL the resolver last switched to: the entry a failed sticky redirect
+    # reverts to, since it need not be in the static list (see _revert_stale_sticky_origin)
+    resolved_entry_url: Optional[str] = field(default=None, repr=False)
     headers: Dict[str, str] = field(default_factory=dict)
     # Transcoding configuration
     is_transcoded: bool = False
@@ -2555,27 +2558,6 @@ class StreamManager:
             silence_count: int = 0
             silence_monitoring_started: bool = False
 
-            def _recover_sticky_origin_if_needed() -> bool:
-                """If sticky session is pinned to a redirected backend that failed, reset to entry URL."""
-                if not stream_info.use_sticky_session:
-                    return False
-
-                known_urls = [stream_info.original_url] + (
-                    stream_info.failover_urls or []
-                )
-                if (
-                    stream_info.current_url
-                    and stream_info.current_url not in known_urls
-                ):
-                    logger.warning(
-                        f"Sticky origin {stream_info.current_url} failed during direct stream. "
-                        f"Reverting to configured entry point."
-                    )
-                    stream_info.current_url = None
-                    return True
-
-                return False
-
             # Outer try/finally guarantees _signal_subscribers_end() runs
             # even when the generator is GC'd without resuming (Starlette
             # stops iterating after client disconnect, so post-loop code
@@ -2988,8 +2970,10 @@ class StreamManager:
                                             break  # Reconnect with new URL
                                         else:
                                             # Sticky-session recovery path: if we were pinned to a redirected backend,
-                                            # reset to the configured entry URL and reconnect once before failing.
-                                            if _recover_sticky_origin_if_needed():
+                                            # reset to its entry URL and reconnect once before failing.
+                                            if self._revert_stale_sticky_origin(
+                                                stream_info
+                                            ):
                                                 logger.info(
                                                     f"Retrying stream {stream_id} after sticky origin recovery"
                                                 )
@@ -3769,7 +3753,7 @@ class StreamManager:
                                 stream_info.failover_resolver_url
                                 or stream_info.failover_urls
                             )
-                            if _recover_sticky_origin_if_needed():
+                            if self._revert_stale_sticky_origin(stream_info):
                                 logger.info(
                                     f"Retrying stream {stream_id} after sticky origin recovery"
                                 )
@@ -3972,7 +3956,7 @@ class StreamManager:
                             stream_info.failover_resolver_url
                             or stream_info.failover_urls
                         )
-                        if _recover_sticky_origin_if_needed():
+                        if self._revert_stale_sticky_origin(stream_info):
                             logger.info(
                                 f"Retrying stream {stream_id} after sticky origin recovery"
                             )
@@ -4154,7 +4138,7 @@ class StreamManager:
                                 stream_info.failover_resolver_url
                                 or stream_info.failover_urls
                             )
-                            if _recover_sticky_origin_if_needed():
+                            if self._revert_stale_sticky_origin(stream_info):
                                 logger.info(
                                     f"Retrying stream {stream_id} after sticky origin recovery"
                                 )
@@ -5497,21 +5481,7 @@ class StreamManager:
                 if isinstance(e, httpx.HTTPStatusError):
                     stream_info.last_error_status_code = e.response.status_code
 
-                # STICKY SESSION RECOVERY:
-                # If sticky session is enabled and we were stuck to a specific origin (via redirect)
-                # and it failed, revert to the configured URL to allow implicit load balancer failover.
-                if stream_info.use_sticky_session:
-                    known_urls = [stream_info.original_url] + (
-                        stream_info.failover_urls or []
-                    )
-                    if (
-                        stream_info.current_url
-                        and stream_info.current_url not in known_urls
-                    ):
-                        logger.warning(
-                            f"Sticky origin {stream_info.current_url} failed. Reverting to original configured entry point."
-                        )
-                        stream_info.current_url = None
+                self._revert_stale_sticky_origin(stream_info)
 
                 # Try failover if available and not the last attempt
                 has_failovers = bool(
@@ -6122,9 +6092,32 @@ class StreamManager:
         return allowed or None
 
     @staticmethod
+    def _revert_stale_sticky_origin(stream_info: StreamInfo) -> bool:
+        """When a sticky session's pinned redirect target fails, point it back at its
+        entry so the load balancer can pick another backend. A live resolver selection
+        is an entry too: it need not be in the static list, and treating it as a stale
+        redirect would send the stream back to the primary instead of advancing."""
+        current = stream_info.current_url
+        if not stream_info.use_sticky_session or not current:
+            return False
+        entry = None if stream_info.is_vod else stream_info.resolved_entry_url
+        known_urls = [stream_info.original_url, *(stream_info.failover_urls or [])]
+        if entry:
+            known_urls.append(entry)
+        if current in known_urls:
+            return False
+        logger.warning(
+            f"Sticky origin {current} failed. Reverting to {entry or 'the configured entry point'}."
+        )
+        stream_info.current_url = entry
+        return True
+
+    @staticmethod
     def _apply_failover_metadata(stream_info: StreamInfo) -> None:
         """Merge the resolver's metadata once its URL is the stream's (a null value
         removes the key), so the stream counts against the source it now uses."""
+        if stream_info.failover_resolver_url and not stream_info.is_vod:
+            stream_info.resolved_entry_url = stream_info.current_url
         pending = stream_info.pending_failover_metadata
         stream_info.pending_failover_metadata = None
         if not pending:
