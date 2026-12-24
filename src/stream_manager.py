@@ -504,21 +504,28 @@ class DashProcessor:
         no level depends on the player resolving against a proxy path.
         """
         bases = parent_bases
-        own = [
-            child
-            for child in elem
-            if child.tag == qn("BaseURL") and (child.text or "").strip()
-        ]
+        # An empty BaseURL is a relative reference to the parent's base, so it
+        # is rewritten like any other rather than left to resolve against the
+        # proxy's manifest URL.
+        own = [child for child in elem if child.tag == qn("BaseURL")]
         if own:
             bases = []
             for base_elem in own:
-                text = base_elem.text.strip()
+                text = (base_elem.text or "").strip()
                 location = base_elem.get("serviceLocation")
                 if urlparse(text).scheme:
                     resolved = [(text, location)]
                 else:
+                    # With several parent hosts, the parent's location is what
+                    # tells the resulting choices apart.
+                    several = len(parent_bases) > 1
                     resolved = [
-                        (urljoin(parent_url, text), location or parent_location)
+                        (
+                            urljoin(parent_url, text),
+                            (parent_location or location)
+                            if several
+                            else (location or parent_location),
+                        )
                         for parent_url, parent_location in parent_bases
                     ]
                 index = list(elem).index(base_elem)
@@ -554,10 +561,12 @@ class DashProcessor:
         signed proxy path; it is rewritten when no deeper level sets its own
         BaseURL, since those change what the player resolves it against.
         """
+        # Empty BaseURLs don't change the base, so they don't count here either.
+        levels = {qn(tag) for tag in self._BASE_LEVELS}
         nested_base = any(
-            descendant.tag == qn("BaseURL")
+            descendant.tag == qn("BaseURL") and (descendant.text or "").strip()
             for child in elem
-            if child.tag in {qn(tag) for tag in self._BASE_LEVELS}
+            if child.tag in levels
             for descendant in child.iter()
         )
 

@@ -114,6 +114,34 @@ class TestBaseUrlHierarchy:
         ]
         assert [b.get("serviceLocation") for b in period_bases] == ["a", "b"]
 
+    def test_empty_root_base_becomes_the_manifest_location(self):
+        root = _process(
+            "<BaseURL/><Period><AdaptationSet>"
+            '<SegmentTemplate media="s-$Number$.m4s"/></AdaptationSet></Period>'
+        )
+        assert _bases(root) == [MANIFEST_BASE]
+
+    def test_empty_child_base_is_the_parent_base(self):
+        root = _process("<BaseURL>https://a.test/</BaseURL><Period><BaseURL/></Period>")
+        assert _bases(_first(root, "{}Period")) == ["https://a.test/"]
+
+    def test_child_location_under_several_hosts_keeps_them_apart(self):
+        root = _process(
+            '<BaseURL serviceLocation="a">https://a.test/</BaseURL>'
+            '<BaseURL serviceLocation="b">https://b.test/</BaseURL>'
+            '<Period><BaseURL serviceLocation="x">p/</BaseURL></Period>'
+        )
+        period_bases = _first(root, "{}Period").findall(_q("BaseURL"))
+        assert [b.get("serviceLocation") for b in period_bases] == ["a", "b"]
+
+    def test_child_location_kept_under_a_single_host(self):
+        root = _process(
+            '<BaseURL serviceLocation="a">https://a.test/</BaseURL>'
+            '<Period><BaseURL serviceLocation="x">p/</BaseURL></Period>'
+        )
+        (period_base,) = _first(root, "{}Period").findall(_q("BaseURL"))
+        assert period_base.get("serviceLocation") == "x"
+
     def test_absolute_child_base_ignores_parent(self):
         root = _process(
             "<BaseURL>https://a.test/</BaseURL>"
@@ -173,6 +201,17 @@ class TestSegmentTemplateReferences:
         )
         template = _first(root, ".//{}SegmentTemplate")
         assert template.get("media") == "../seg-$Number$.m4s"
+
+    def test_empty_deeper_base_does_not_block_the_rewrite(self):
+        root = _process(
+            "<Period><AdaptationSet>"
+            '<SegmentTemplate media="../seg-$Number$.m4s"/>'
+            "<Representation id='v'><BaseURL/></Representation>"
+            "</AdaptationSet></Period>"
+        )
+        media = _first(root, ".//{}SegmentTemplate").get("media")
+        assert _decode(media) == "https://origin.test/"
+        assert media.endswith("/seg-$Number$.m4s")
 
     def test_root_relative_segment_url_goes_through_file_route(self):
         root = _process(
