@@ -2680,10 +2680,10 @@ class StreamManager:
                 and settings.STRICT_LIVE_TS_OVERLAP_TRIM
                 else None
             )
-            # What armed the pending trim, for the log line, and the failover the
-            # trimmer was last armed for (each failover is trimmed once).
+            # What armed the pending trim, for the log line, and the failover
+            # count at the last connection (a pass with the same count is a retry).
             overlap_trim_cause = "silent reconnect"
-            trim_armed_for_failover = 0
+            last_failover_count = 0
             broke_for_failover = (
                 False  # True when inner loop broke due to failover_event detection
             )
@@ -2763,17 +2763,24 @@ class StreamManager:
                     # this only triggers for failovers (failover_count > 0).
                     if failover_count > 0:
                         mark_discontinuity = True
-                    # A replacement account often replays what the client already has.
-                    # Look for the delivered tail in it, once per failover; a retry of
-                    # the same failover keeps the search that is already pending.
-                    if (
-                        overlap_trimmer is not None
-                        and settings.STRICT_LIVE_TS_FAILOVER_OVERLAP_TRIM
-                        and failover_count > trim_armed_for_failover
-                    ):
-                        trim_armed_for_failover = failover_count
-                        if overlap_trimmer.arm():
-                            overlap_trim_cause = "failover"
+                    # Every new connection gets a fresh search. Bytes still held
+                    # from a connection that died mid-search would otherwise be
+                    # spliced to the next one inside the search buffer, out of
+                    # packet alignment, with its time counting against MAX_WAIT;
+                    # the next connection replays them anyway. A replacement
+                    # account (or a retry of one) often replays what the client
+                    # already has, so failovers are searched too when enabled.
+                    if overlap_trimmer is not None:
+                        rearm_failover = (
+                            settings.STRICT_LIVE_TS_FAILOVER_OVERLAP_TRIM
+                            and failover_count > 0
+                        )
+                        if (
+                            rearm_failover or overlap_trimmer.pending
+                        ) and overlap_trimmer.arm():
+                            if failover_count > last_failover_count:
+                                overlap_trim_cause = "failover"
+                        last_failover_count = failover_count
 
                     try:
                         # Get current URL (may have changed due to failover)
