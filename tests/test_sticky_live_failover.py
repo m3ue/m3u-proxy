@@ -99,3 +99,70 @@ class StickyLiveFailoverTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             calls, [(urls[0], -1, "source-0", 42), (urls[1], 0, "source-1", 42)]
         )
+
+
+class StickyLiveHlsFailoverTest(unittest.IsolatedAsyncioTestCase):
+    """The playlist fetch shares the sticky recovery: a resolver-selected B that
+    fails reports B to the resolver (not null) and advances to C, never back to A."""
+
+    async def test_failed_resolver_selection_advances_from_itself(self):
+        attempts, calls = await self._fetch(redirect=False)
+        self.assertEqual(attempts, ["b", "c"])
+        self.assertEqual(calls, [self.url("a"), self.url("b")])
+
+    async def test_failed_redirect_target_reverts_to_resolver_selection(self):
+        attempts, calls = await self._fetch(redirect=True)
+        self.assertEqual(attempts, ["b", "d", "d", "c"])
+        self.assertEqual(calls, [self.url("a"), self.url("b")])
+
+    @staticmethod
+    def url(host):
+        return f"http://{host}.test/live.m3u8"
+
+    async def _fetch(self, redirect):
+        manager = StreamManager(enable_pooling=False)
+        self.addAsyncCleanup(manager.live_stream_client.aclose)
+        await manager.http_client.aclose()
+        attempts = []
+        calls = []
+        playlist = "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6.0,\nseg.ts\n"
+
+        def provider(request):
+            host = request.url.host[0]
+            attempts.append(host)
+            if host == "b" and redirect:
+                return httpx.Response(302, headers={"location": self.url("d")})
+            if host == "c" or (host == "d" and attempts.count("d") == 1):
+                return httpx.Response(200, text=playlist)
+            return httpx.Response(503)
+
+        async def resolve(client, url, *, json):
+            calls.append(json["current_url"])
+            return httpx.Response(
+                200, json={"next_url": self.url("bc"[len(calls) - 1])}
+            )
+
+        manager.http_client = httpx.AsyncClient(
+            transport=httpx.MockTransport(provider), follow_redirects=True
+        )
+        self.addAsyncCleanup(manager.http_client.aclose)
+        sid = await manager.get_or_create_stream(
+            self.url("a"),
+            failover_resolver_url="http://editor.test/resolve",
+            metadata={"id": 42},
+            use_sticky_session=True,
+        )
+        with patch.object(httpx.AsyncClient, "post", resolve):
+            self.assertTrue(await manager._update_failover_url(sid))
+            if redirect:
+                content = await manager.get_playlist_content(
+                    sid, "one", "http://proxy.test/hls"
+                )
+                self.assertIsNotNone(content)
+                self.assertEqual(manager.streams[sid].current_url, self.url("d"))
+            content = await manager.get_playlist_content(
+                sid, "one", "http://proxy.test/hls"
+            )
+        self.assertIsNotNone(content)
+        self.assertEqual(manager.streams[sid].current_url, self.url("c"))
+        return attempts, calls
