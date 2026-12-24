@@ -4424,6 +4424,17 @@ class StreamManager:
                         # Handoff decided either way — stop the promoted subscriber waiting.
                         self._settle_handoff(stream_id)
 
+                # No successful upstream headers: prefetch must not turn a failed
+                # VOD start into a successful empty response. Cleanup sets the
+                # cancel event too, so distinguish cancellation before cleanup.
+                startup_failed = (
+                    stream_info.is_vod
+                    and not stream_info.is_live_continuous
+                    and provider_status_code is None
+                    and not cancel_event.is_set()
+                    and generation == stream_info.direct_generation
+                )
+
                 # Primary reader is exiting — promote one subscriber to take over.
                 # The rest stay attached and receive chunks from the new primary.
                 if stream_info.end_session_on_reconnect and not cancel_event.is_set():
@@ -4468,6 +4479,10 @@ class StreamManager:
                 else:
                     # Cleanup client - pass connection_id to prevent race conditions
                     await self.cleanup_client(client_id, connection_id)
+                if startup_failed:
+                    raise HTTPException(
+                        status_code=502, detail="VOD upstream unavailable"
+                    )
             finally:
                 # Safety net: signal subscribers no matter how the generator
                 # exits (GC, GeneratorExit, exception).  This is idempotent —
