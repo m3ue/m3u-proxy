@@ -147,6 +147,16 @@ class _Section:
         return result
 
 
+def has_single_mpeg_audio(prefix: bytes) -> bool:
+    """Probe a bounded TS prefix; never emit data or relax the strict adapter."""
+    probe = _MpegAudioProbe(max_probe_bytes=32768)
+    try:
+        probe.feed(prefix[:32768])
+    except TSCanonicalizationError:
+        return False
+    return probe._mapping is not None
+
+
 class TSCanonicalizer:
     """Incremental bounded TS-188 adapter; no I/O and no global mutable state."""
 
@@ -329,7 +339,7 @@ class TSCanonicalizer:
                     )
             streams.append((kind, pid, desc))
         video = [s for s in streams if s[0] == 27]
-        audio = [s for s in streams if s[0] in (6, 15, 129)]
+        audio = [s for s in streams if s[0] in self._audio_types]
         if len(streams) != 2 or len(video) != 1 or len(audio) != 1:
             raise TSCanonicalizationError("only one H264 + AAC/AC3 program supported")
         v, a = video[0], audio[0]
@@ -352,6 +362,8 @@ class TSCanonicalizer:
         self._canonical_pmt = _table(2, body)
         self._mapping = {v[1]: 256, a[1]: 257, pcr: role}
         self._source_pmt = table
+
+    _audio_types = (6, 15, 129)
 
     def _next_cc(self, pid, payload):
         previous = self._cc.get(pid)
@@ -405,3 +417,7 @@ class TSCanonicalizer:
             )
             + packet[4:]
         )
+
+
+class _MpegAudioProbe(TSCanonicalizer):
+    _audio_types = (3, 4)

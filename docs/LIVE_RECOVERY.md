@@ -7,6 +7,17 @@ For players that **do not reconnect** when a live HTTP body ends, the existing
 pooled FFmpeg transcoder. No manual inner `/streams` + `/transcode` creation, URL
 rewrite, second player GET, or operator action is needed for automatic failover.
 
+`LIVE_NORMALIZE_MPEG_AUDIO=true` (server setting, default `false`) can help
+when a normalized CPU or VAAPI stream switches between MP2 and AAC. On each
+private input connection, if the first 32 KiB identify a single H.264 video
+and one MPEG audio track (TS types 3/4), a local FFmpeg pipe copies video and
+encodes audio to AAC at 128 kb/s before the persistent transcoder. This adds
+startup latency, CPU cost and lossy audio processing, including when both
+sources have MPEG audio. Use only with known stable track layouts. Incomplete
+or unsupported probes pass through unchanged; late track changes are not
+handled. This is not a general codec switch guarantee. Direct, QSV and VOD
+paths do not opt in. Set the flag back to `false` and restart to revert.
+
 Prerequisites (one server process per instance, FFmpeg with libx264/AAC, and
 transcoding pooling). Redis pooling, the default for M3U Editor deployments, works
 as is:
