@@ -18,6 +18,7 @@ import uuid
 import xml.etree.ElementTree as ET
 from collections import deque
 from contextlib import aclosing
+from email.utils import parsedate_to_datetime
 from typing import Any, AsyncGenerator, Callable, Dict, List, Optional, Set
 from urllib.parse import urlparse, urljoin, quote
 from datetime import datetime, timezone, timedelta
@@ -40,6 +41,22 @@ from url_signing import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _retry_after_exceeds(response: httpx.Response, delay: float) -> bool:
+    """A provider cooldown can outlast the next scheduled same-URL retry."""
+    if response.status_code not in (429, 503):
+        return False
+    value = response.headers.get("retry-after", "").strip()
+    if not value:
+        return False
+    if value.isascii() and value.isdigit():
+        return float(value) > delay
+    try:
+        until = parsedate_to_datetime(value)
+        return (until - datetime.now(timezone.utc)).total_seconds() > delay
+    except (ValueError, TypeError, OverflowError, IndexError):
+        return False
 
 
 class _DirectGenerationEnded(Exception):
@@ -4108,17 +4125,29 @@ class StreamManager:
                         allow_initial_retry = (
                             not stream_info.is_vod
                         ) or bytes_served == 0
-                        if (
+                        can_retry = (
                             retry_count < max_retries
                             and not total_timeout_exceeded
                             and allow_initial_retry
-                        ):
-                            retry_count += 1
+                        )
+                        if can_retry:
                             current_delay = (
-                                retry_delay * (1.5 ** (retry_count - 1))
+                                retry_delay * (1.5**retry_count)
                                 if settings.STREAM_RETRY_EXPONENTIAL_BACKOFF
                                 else retry_delay
                             )
+                            # Prefer the resolver to retrying inside a provider cooldown.
+                            if (
+                                stream_info.is_live_continuous
+                                and not stream_info.is_vod
+                                and stream_info.failover_resolver_url
+                                and failover_count < max_failovers
+                                and isinstance(e, httpx.HTTPStatusError)
+                                and _retry_after_exceeds(e.response, current_delay)
+                            ):
+                                can_retry = False
+                        if can_retry:
+                            retry_count += 1
                             logger.info(
                                 f"Retrying connection after {type(e).__name__} for stream {stream_id}, client {client_id} "
                                 f"(attempt {retry_count}/{max_retries}, delay: {current_delay}s)"
