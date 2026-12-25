@@ -770,8 +770,13 @@ def build_source_headers(stream_info: StreamInfo, url: str) -> httpx.Headers:
     return headers
 
 
-def _validate_vod_resume(response: httpx.Response, start: int, end: Optional[int]):
-    """Do not splice a full file or a different byte range into an open response."""
+def _validate_vod_resume(
+    response: httpx.Response,
+    start: int,
+    end: Optional[int],
+    etag: Optional[bytes] = None,
+):
+    """Do not splice another byte range or representation into an open response."""
     match = re.fullmatch(
         r"bytes (\d+)-(\d+)/(\d+|\*)",
         response.headers.get("content-range", "").strip(),
@@ -791,6 +796,13 @@ def _validate_vod_resume(response: httpx.Response, start: int, end: Optional[int
     length = response.headers.get("content-length")
     if length is not None and (not length.isdigit() or int(length) != last - first + 1):
         raise _InvalidVODResume("Content-Length does not match Content-Range")
+    resumed_etag = response.headers.get("etag")
+    if (
+        etag is not None
+        and resumed_etag is not None
+        and resumed_etag.strip().encode(response.headers.encoding) != etag
+    ):
+        raise _InvalidVODResume("Provider returned a different ETag")
 
 
 class StreamManager:
@@ -2684,6 +2696,7 @@ class StreamManager:
 
             bytes_served = 0
             resume_from_byte = None
+            vod_etag = None
             chunk_count = 0
             response = None
             stream_context = None
@@ -2850,6 +2863,11 @@ class StreamManager:
                                 break
                             end = "" if range_end is None else str(range_end)
                             headers["Range"] = f"bytes={resume_from_byte}-{end}"
+                            if vod_etag is not None:
+                                headers.pop("If-Range", None)
+                                headers = httpx.Headers(
+                                    [*headers.raw, (b"If-Range", vod_etag)]
+                                )
                             logger.info(
                                 f"Resuming VOD upstream from byte {resume_from_byte}"
                             )
@@ -2896,7 +2914,9 @@ class StreamManager:
                         if stream_info.is_vod and resume_from_byte is not None:
                             # Validate before reading anything from this response.
                             # A 200 or a wrong offset would replay or skip content.
-                            _validate_vod_resume(response, resume_from_byte, range_end)
+                            _validate_vod_resume(
+                                response, resume_from_byte, range_end, vod_etag
+                            )
 
                         # 416 means the requested range starts at/after EOF - players
                         # probing the end of a VOD/catchup file (e.g. mpv/ffmpeg) do this
@@ -2933,6 +2953,20 @@ class StreamManager:
                         provider_content_length = response.headers.get("content-length")
 
                         if stream_info.is_vod and resume_from_byte is None:
+                            # Fixed VOD must keep the same representation. Catch-up
+                            # can grow and change its ETag while retaining the prefix.
+                            # If-Range permits only a valid strong entity tag.
+                            etag = response.headers.get("etag", "").strip()
+                            # Preserve opaque tag bytes across header encodings.
+                            etag = (
+                                etag.encode(response.headers.encoding) if etag else b""
+                            )
+                            vod_etag = (
+                                etag
+                                if "/timeshift/" not in stream_info.original_url.lower()
+                                and re.fullmatch(rb'"[\x21\x23-\x7e\x80-\xff]*"', etag)
+                                else None
+                            )
                             # A suffix range can start somewhere other than zero.
                             selected = re.fullmatch(
                                 r"bytes (\d+)-(\d+)/(\d+|\*)",
