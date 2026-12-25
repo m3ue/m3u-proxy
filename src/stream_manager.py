@@ -2706,6 +2706,7 @@ class StreamManager:
 
             # Retry tracking variables for handling temporary connection issues
             retry_count = 0
+            resolver_miss = None
             max_retries = settings.STREAM_RETRY_ATTEMPTS
             retry_delay = settings.STREAM_RETRY_DELAY
             total_timeout_start = asyncio.get_event_loop().time()
@@ -2900,6 +2901,7 @@ class StreamManager:
 
                         # Reset retry counter on successful connection
                         # This gives us fresh retries for any issues during streaming
+                        resolver_miss = None
                         if retry_count > 0:
                             logger.info(
                                 f"Connection successful after {retry_count} retries, resetting retry counter"
@@ -4096,6 +4098,31 @@ class StreamManager:
                         if isinstance(e, httpx.HTTPStatusError):
                             stream_info.last_error_status_code = e.response.status_code
 
+                        # An empty resolver result must not cost the same-URL retries.
+                        if (
+                            settings.LIVE_RESOLVER_FIRST_503
+                            and stream_info.is_live_continuous
+                            and not stream_info.is_vod
+                            and stream_info.failover_resolver_url
+                            and isinstance(e, httpx.HTTPStatusError)
+                            and e.response.status_code == 503
+                            and retry_count == 0
+                            and max_retries > 0
+                            and failover_count < max_failovers
+                            and not cancel_event.is_set()
+                        ):
+                            await e.response.aclose()
+                            switched = await select_failover(stream_id, "live_503")
+                            if cancel_event.is_set() or (
+                                _input_request is not None
+                                and not input_request_is_active()
+                            ):
+                                break
+                            if switched:
+                                failover_count += 1
+                                continue
+                            resolver_miss = active_url
+
                         # Check if we can retry before failover
                         elapsed_total = (
                             asyncio.get_event_loop().time() - total_timeout_start
@@ -4146,9 +4173,12 @@ class StreamManager:
                             continue  # Retry with same URL
 
                         # Retries exhausted, try automatic failover
-                        has_failover = bool(
-                            stream_info.failover_resolver_url
-                            or stream_info.failover_urls
+                        has_failover = (
+                            bool(
+                                stream_info.failover_resolver_url
+                                or stream_info.failover_urls
+                            )
+                            and resolver_miss != active_url
                         )
                         if self._revert_stale_sticky_origin(stream_info):
                             logger.info(
@@ -6298,6 +6328,9 @@ class StreamManager:
 
                 data = response.json()
                 next_url = data.get("next_url")
+                if reason == "live_503" and next_url == payload["current_url"]:
+                    stream_info.pending_failover_metadata = None
+                    return None
 
                 if next_url:
                     logger.info(f"Failover resolver returned URL: {next_url}")
