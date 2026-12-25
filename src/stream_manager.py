@@ -725,6 +725,14 @@ class ShieldedUpstreamReader:
     async def _read(self) -> bytes:
         return await self._iterator.__anext__()
 
+    async def aclose(self) -> None:
+        """Stop a shielded read only when the final owner closes the iterator."""
+        pending = self._pending
+        if pending is not None:
+            pending.cancel()
+            await asyncio.gather(pending, return_exceptions=True)
+        await self._iterator.aclose()
+
     @staticmethod
     def _consume_result(future: asyncio.Future) -> None:
         # Retrieve the outcome of an abandoned read so asyncio doesn't log
@@ -2212,8 +2220,8 @@ class StreamManager:
                     # resetting here would make its stale-generation guard skip it.
                     return
                 stream_context, response = await _open_fresh_upstream()
-                stream_iterator = ShieldedUpstreamReader(
-                    response.aiter_bytes(chunk_size=32768)
+                stream_context, stream_iterator = self._live_audio_reader(
+                    stream_info, stream_context, response
                 )
                 # A fresh connection usually starts from the provider's rolling
                 # buffer, behind what viewers already have. Trim the replayed
@@ -2325,6 +2333,27 @@ class StreamManager:
                     )
                 await self._end_direct_generation(stream_id, connection_id)
             self._signal_subscribers_end(stream_id, connection_id)
+
+    def _live_audio_reader(self, info, context, response):
+        source = response.aiter_bytes(chunk_size=32768)
+        if not settings.LIVE_NORMALIZE_MPEG_AUDIO:
+            return context, ShieldedUpstreamReader(source)
+        outer = self.streams.get(info.normalization_parent_id)
+        if not (
+            outer is not None
+            and outer.normalization_input_id == info.stream_id
+            and outer.metadata.get("normalization_encoder") in ("cpu", "vaapi")
+        ):
+            return context, ShieldedUpstreamReader(source)
+
+        from contextlib import AsyncExitStack
+        from live_audio import adapt_audio
+
+        reader = ShieldedUpstreamReader(adapt_audio(source))
+        lifetime = AsyncExitStack()
+        lifetime.push_async_exit(context)
+        lifetime.push_async_callback(reader.aclose)
+        return lifetime, reader
 
     def _is_qsv_owned_input(self, stream_info: StreamInfo) -> bool:
         """Only the reciprocal, server-created private input can opt in."""
@@ -2912,8 +2941,8 @@ class StreamManager:
                         # IMPORTANT: Async iterators can only be consumed once! We must use the same
                         # iterator for both pre-buffering and main streaming. The pre-buffer phase yields
                         # chunks directly (no storage), then breaks to let the main loop continue seamlessly.
-                        stream_iterator = ShieldedUpstreamReader(
-                            response.aiter_bytes(chunk_size=32768)
+                        stream_context, stream_iterator = self._live_audio_reader(
+                            stream_info, stream_context, response
                         )
 
                         # Initialize last_chunk_time for circuit breaker tracking
