@@ -27,6 +27,7 @@ from fastapi.responses import Response, StreamingResponse
 
 from config import settings
 from network_guard import event_hooks, fetch_options, link_guard
+from live_backup import MP4Backup, checked_backup
 from redis_config import shares_listener_with_workers
 from ts_overlap import OverlapTrimmer, TRIM_MATCHED, TRIM_NO_MATCH
 from ts_canonicalizer import TSCanonicalizer, TSCanonicalizationError
@@ -2177,6 +2178,7 @@ class StreamManager:
         self._direct_broadcast_queues[stream_id].pop(connection_id, None)
 
         active_url = stream_info.current_url or stream_info.original_url
+        check_promoted_backup = self._check_live_backup(stream_info)
         headers = build_source_headers(stream_info, active_url)
 
         client_to_use = (
@@ -2264,8 +2266,9 @@ class StreamManager:
                     # resetting here would make its stale-generation guard skip it.
                     return
                 stream_context, response = await _open_fresh_upstream()
+                chunks = response.aiter_bytes(chunk_size=32768)
                 stream_iterator = ShieldedUpstreamReader(
-                    response.aiter_bytes(chunk_size=32768)
+                    checked_backup(chunks) if check_promoted_backup else chunks
                 )
                 # A fresh connection usually starts from the provider's rolling
                 # buffer, behind what viewers already have. Trim the replayed
@@ -2377,6 +2380,27 @@ class StreamManager:
                     )
                 await self._end_direct_generation(stream_id, connection_id)
             self._signal_subscribers_end(stream_id, connection_id)
+
+    def _check_live_backup(self, info: StreamInfo) -> bool:
+        if not (
+            settings.LIVE_SKIP_MP4_BACKUPS
+            and info.failover_attempts > 0
+            and info.current_url
+            and info.current_url != info.original_url
+            and (settings.STRICT_LIVE_TS or info.strict_live_ts)
+            and info.is_live_continuous
+            and info.single_recovery_per_exit
+            and not info.end_session_on_reconnect
+            and not info.is_vod
+            and not info.is_hls
+        ):
+            return False
+        outer = self.streams.get(info.normalization_parent_id)
+        return bool(
+            outer is not None
+            and outer.normalization_input_id == info.stream_id
+            and outer.metadata.get("normalization_encoder") in ("cpu", "vaapi")
+        )
 
     def _is_qsv_owned_input(self, stream_info: StreamInfo) -> bool:
         """Only the reciprocal, server-created private input can opt in."""
@@ -2648,6 +2672,7 @@ class StreamManager:
             settings.STRICT_LIVE_TS or stream_info.strict_live_ts
         ) and not stream_info.is_vod
 
+        attempts_before_breaker = stream_info.failover_attempts
         # Check circuit breaker - if upstream marked as bad, try failover immediately
         # Skip for VOD/timeshift since it's provider-specific
         if (
@@ -2837,6 +2862,7 @@ class StreamManager:
                     try:
                         # Get current URL (may have changed due to failover)
                         active_url = stream_info.current_url or stream_info.original_url
+                        check_backup = self._check_live_backup(stream_info)
 
                         # Emit stream started event (or resumed after failover)
                         if failover_count == 0:
@@ -2968,9 +2994,10 @@ class StreamManager:
                         # IMPORTANT: Async iterators can only be consumed once! We must use the same
                         # iterator for both pre-buffering and main streaming. The pre-buffer phase yields
                         # chunks directly (no storage), then breaks to let the main loop continue seamlessly.
-                        stream_iterator = ShieldedUpstreamReader(
-                            response.aiter_bytes(chunk_size=32768)
-                        )
+                        chunks = response.aiter_bytes(chunk_size=32768)
+                        if check_backup:
+                            chunks = checked_backup(chunks)
+                        stream_iterator = ShieldedUpstreamReader(chunks)
 
                         # Initialize last_chunk_time for circuit breaker tracking
                         last_chunk_time = asyncio.get_event_loop().time()
@@ -3933,6 +3960,63 @@ class StreamManager:
                         await self.cleanup_client(client_id, connection_id)
                         return  # Exit the generator cleanly
 
+                    except MP4Backup:
+                        # Never hand a rejected response to another viewer.
+                        rejected, stream_context = stream_context, None
+                        response = None
+                        stream_iterator = None
+
+                        def owns_response():
+                            return (
+                                not cancel_event.is_set()
+                                and self.streams.get(stream_id) is stream_info
+                                and stream_info.direct_generation == generation
+                                and self._direct_broadcast_primary.get(stream_id)
+                                == connection_id
+                            )
+
+                        def still_active():
+                            return (
+                                owns_response()
+                                and self._check_live_backup(stream_info)
+                                and not stream_info.failover_event.is_set()
+                                and (
+                                    stream_info.current_url or stream_info.original_url
+                                )
+                                == active_url
+                            )
+
+                        try:
+                            await rejected.__aexit__(None, None, None)
+                            # Count selections before the first read as well as manual switches.
+                            used = (
+                                stream_info.failover_attempts - attempts_before_breaker
+                            )
+                            if (
+                                still_active()
+                                and max(used, failover_count) < max_failovers
+                            ):
+                                await self._update_failover_url(
+                                    stream_id, "live_mp4_backup", active=still_active
+                                )
+                            # A parallel selector may already have picked the next URL.
+                            if (
+                                not owns_response()
+                                or not stream_info.failover_event.is_set()
+                                or not stream_info.current_url
+                                or stream_info.current_url == active_url
+                            ):
+                                break
+                        except asyncio.CancelledError:
+                            cancel_event.set()
+                            await self.cleanup_client(client_id, connection_id)
+                            raise
+                        failover_count = max(
+                            failover_count + 1,
+                            stream_info.failover_attempts - attempts_before_breaker,
+                        )
+                        chunk_count_at_last_reconnect = chunk_count
+                        continue
                     except _DirectGenerationEnded:
                         break
 
@@ -6343,7 +6427,11 @@ class StreamManager:
             return False
 
     async def _resolve_next_failover_url(
-        self, stream_id: str, reason: str = "unknown"
+        self,
+        stream_id: str,
+        reason: str = "unknown",
+        *,
+        active: Optional[Callable[[], bool]] = None,
     ) -> Optional[str]:
         """Resolve the next failover URL using either resolver callback or static list
 
@@ -6378,6 +6466,9 @@ class StreamManager:
                     response = await client.post(
                         stream_info.failover_resolver_url, json=payload
                     )
+
+                if active is not None and not active():
+                    return None
 
                 if not response.is_success:
                     logger.warning(
@@ -6512,6 +6603,7 @@ class StreamManager:
         reason: str = "manual",
         *,
         expected_generation: Optional[int] = None,
+        active: Optional[Callable[[], bool]] = None,
     ) -> bool:
         """Update to next failover URL and signal all clients to reconnect
 
@@ -6537,7 +6629,12 @@ class StreamManager:
 
         # Resolve the next failover URL using the preferred method
         old_url = stream_info.current_url
-        next_url = await self._resolve_next_failover_url(stream_id, reason=reason)
+        if active is None:
+            next_url = await self._resolve_next_failover_url(stream_id, reason=reason)
+        else:
+            next_url = await self._resolve_next_failover_url(
+                stream_id, reason=reason, active=active
+            )
 
         if expected_generation is not None and (
             self.streams.get(stream_id) is not stream_info
