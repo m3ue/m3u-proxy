@@ -70,10 +70,8 @@ class TestFullIntegration:
 
         mock_stream_data = b"fake_mp4_stream_data"
 
-        with patch("httpx.AsyncClient") as mock_client_class:
-            mock_client = Mock()
-            mock_client_class.return_value = mock_client
-
+        # The app already owns its HTTP client when this test starts.
+        with patch("api.stream_manager.http_client.stream") as origin:
             # Mock direct stream response
             stream_response = Mock()
             stream_response.status_code = 200
@@ -88,7 +86,7 @@ class TestFullIntegration:
             async_context_manager = AsyncMock()
             async_context_manager.__aenter__ = AsyncMock(return_value=stream_response)
             async_context_manager.__aexit__ = AsyncMock(return_value=None)
-            mock_client.stream.return_value = async_context_manager
+            origin.return_value = async_context_manager
 
             # 1. Create direct stream
             create_payload = {
@@ -105,6 +103,8 @@ class TestFullIntegration:
             # 2. Access direct stream
             direct_response = client.get(f"/stream/{stream_id}")
             assert direct_response.status_code == 200
+            assert direct_response.content == mock_stream_data
+            origin.assert_called_once()
 
     def test_multiple_clients_same_stream(self, client):
         """Test multiple clients accessing the same stream"""
