@@ -269,6 +269,15 @@ STREAM_TOTAL_TIMEOUT=60.0
 STREAM_RETRY_EXPONENTIAL_BACKOFF=false
 # Timeout for receiving data chunks (seconds)
 LIVE_CHUNK_TIMEOUT_SECONDS=15.0
+# Optional for strict, continuous VAAPI live inputs with a failover resolver.
+# After media starts, a 5.5s pause on the primary allows a 1s resolver lookup
+# while the original read stays open (requires a chunk timeout above 6.5s).
+# Returning data wins. Already selected backups keep the normal timeout.
+# Setting private_origins (even []) on the input or output disables the
+# early probe: a backup redirect may be refused when opening the stream.
+# Enable only with a resolver that tolerates unused selections: a request
+# may reach the editor even if the primary resumes before the reply.
+LIVE_PRIMARY_STALL_PROBE=false
 # When a shared stream's reading client disconnects, how long (seconds) the
 # client taking over waits to reuse its upstream connection before opening a new one
 PRIMARY_HANDOFF_WAIT_SECONDS=2.0

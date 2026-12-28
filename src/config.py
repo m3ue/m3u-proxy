@@ -232,6 +232,8 @@ class Settings(BaseSettings):
     # using a short per-chunk timeout allows the proxy to detect the stall
     # and trigger existing failover/reconnect logic instead of hanging.
     LIVE_CHUNK_TIMEOUT_SECONDS: float = 15.0
+    # Probe the resolver during a stalled primary read on normalized VAAPI live TS.
+    LIVE_PRIMARY_STALL_PROBE: bool = False
 
     # Per-chunk read timeout (seconds) for VOD/direct-play streams specifically.
     # Kept shorter than LIVE_CHUNK_TIMEOUT_SECONDS because VOD upstream stalls
