@@ -266,6 +266,8 @@ class Settings(BaseSettings):
     # hiccups or temporary upstream issues without immediately failing the stream.
     # Number of retry attempts for the same URL before trying failover
     STREAM_RETRY_ATTEMPTS: int = 3
+    # Prefer a distinct resolver target on live 503 before same-URL retries.
+    LIVE_RESOLVER_FIRST_503: bool = False
     # Delay (in seconds) between retry attempts
     STREAM_RETRY_DELAY: float = 1.0
     # Total timeout (in seconds) across all retry attempts before giving up

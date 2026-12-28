@@ -27,6 +27,16 @@ Add these settings to your `.env` file or Docker environment:
 - **Description**: Number of retry attempts for the same URL before trying failover
 - **Example**: `STREAM_RETRY_ATTEMPTS=5`
 
+### LIVE_RESOLVER_FIRST_503
+- **Type**: Boolean
+- **Default**: `false`
+- **Description**: On a direct continuous live stream with a failover resolver,
+  ask for a different source on the first HTTP 503 before retrying the same URL.
+  If the resolver has no alternative or returns the same URL, keep the configured
+  retries without repeating the lookup on exhaustion. The resolver can add latency
+  when it is slow. This does not change movie playback, static-only failover,
+  other HTTP statuses or the resolver's failover budget.
+
 ### STREAM_RETRY_DELAY
 - **Type**: Float (seconds)
 - **Default**: `1.0`
