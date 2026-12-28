@@ -14,6 +14,7 @@ from typing import AsyncIterator, Dict, List, Optional, Tuple, Any
 import logging
 from config import settings
 from hls_input import hls_extension_args, is_hls_url
+from profile_guard import resolver_arguments
 import os
 import tempfile
 
@@ -283,17 +284,12 @@ class SharedTranscodingProcess:
 
     async def _start_resolver_process(self) -> bool:
         """Start a streamlink or yt-dlp subprocess and pipe its stdout to clients"""
-        import shlex
-
         resolver_binary = "yt-dlp" if self.resolver_type == "ytdlp" else "streamlink"
         args_str = self.resolver_args or (
             "best" if self.resolver_type == "streamlink" else "bestvideo+bestaudio/best"
         )
 
-        try:
-            extra = shlex.split(args_str)
-        except ValueError:
-            extra = [args_str]
+        extra = resolver_arguments(self.resolver_type or "", args_str)
 
         if self.resolver_type == "streamlink":
             # streamlink URL QUALITY [OPTIONS] -O
