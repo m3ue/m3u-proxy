@@ -11,6 +11,13 @@ _URL_RE = re.compile(
     r'(?:https?|rtmps?|ftps?|hls|rediss?)://[^\s"\'<>\[\]{}\|\\^`]+',
     re.IGNORECASE,
 )
+# The same URLs percent-encoded inside a query value, as the proxy's rewritten
+# links carry them (/hls/<id>/segment.ts?url=https%3A%2F%2F...&sig=...). They show
+# up in access-log paths and end at the next parameter.
+_ENCODED_URL_RE = re.compile(
+    r'(?:https?|rtmps?|ftps?|hls|rediss?)%3A%2F%2F[^\s&"\'<>]+',
+    re.IGNORECASE,
+)
 # Matches key=value, key: value, key='value', key="value".
 # Group 1: keyword, group 2: optional quote, group 3: value, \2: matching close quote.
 _USER_RE = re.compile(
@@ -43,6 +50,7 @@ _UUID_RE = re.compile(
 
 def _scrub(text: str) -> str:
     text = _URL_RE.sub("****", text)
+    text = _ENCODED_URL_RE.sub("****", text)
     text = _USER_RE.sub(r"\1=\2****\2", text)
     text = _TOKEN_RE.sub(r"\1\2\3****\3", text)
     text = _AUTH_HEADER_RE.sub(r"\1: ****", text)

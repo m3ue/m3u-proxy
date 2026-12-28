@@ -133,6 +133,21 @@ STRICT_LIVE_TS_OVERLAP_TRIM=true
 STRICT_LIVE_TS_OVERLAP_SIGNATURE_SIZE=16384
 STRICT_LIVE_TS_OVERLAP_MAX_SEARCH_SIZE=67108864
 STRICT_LIVE_TS_OVERLAP_MAX_WAIT=10
+
+# Overlap trimming on failover (default: false)
+# Applies the same trim when the proxy fails over to another URL, whether the
+# failover comes from the circuit breaker, an upstream error, a closed
+# connection or the manual failover API. Meant for failover between accounts of
+# the same provider (such as a Provider Pool), which usually serve
+# byte-identical MPEG-TS that starts a few seconds behind what the client
+# already has. On a match the client continues from the exact next byte, with
+# no discontinuity marker. On no match (for example a different provider, or a
+# replay longer than the limits above) the held data is forwarded with the usual
+# discontinuity handling. Pre-buffering is skipped while the search runs, since
+# pre-buffered data would bypass it. The replacement connection is held while
+# searching, so a search that runs to MAX_WAIT can drain the player's buffer.
+# Requires STRICT_LIVE_TS_OVERLAP_TRIM=true.
+STRICT_LIVE_TS_FAILOVER_OVERLAP_TRIM=false
 ```
 
 ### Per-Stream Configuration (API)

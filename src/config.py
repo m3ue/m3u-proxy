@@ -2,7 +2,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 from typing import Optional
 
 # Application version
-VERSION = "0.5.5"
+VERSION = "0.6.1"
 
 
 class Settings(BaseSettings):
@@ -48,7 +48,8 @@ class Settings(BaseSettings):
     # VOD (Video On Demand) timeout - allows clients to pause content for extended periods
     # 5 minutes - allows upstream CDN stalls/re-buffering
     VOD_READ_TIMEOUT: float = 3600.0
-    # 1 hour - allows client pause without losing session
+    # Write timeout for requests to the VOD provider. It doesn't cover a paused
+    # player: see VOD_PAUSE_GRACE_SECONDS.
     VOD_WRITE_TIMEOUT: float = 3600.0
     # Live TV timeout - emphasizes keeping connection alive during client buffering
     # 30 minutes - safety net while supporting client backpressure
@@ -200,6 +201,16 @@ class Settings(BaseSettings):
     # Maximum seconds (after the first byte of the new connection) to hold data while searching.
     # Whichever limit is hit first ends the search, so raise this together with MAX_SEARCH_SIZE.
     STRICT_LIVE_TS_OVERLAP_MAX_WAIT: float = 10.0
+    # Also trim the overlap after a failover (Strict Live TS Mode, with
+    # STRICT_LIVE_TS_OVERLAP_TRIM on). Meant for failover between accounts of the
+    # same provider, such as a Provider Pool, which usually serve byte-identical
+    # MPEG-TS: the replacement connection often starts a few seconds behind what the
+    # client already has. Uses the signature and search limits above. On a match the
+    # client continues from the exact next byte with no discontinuity marker; on no
+    # match the held data is forwarded with the usual discontinuity handling. The
+    # replacement is held while searching, up to the limits above, so a long search
+    # can drain the player's buffer. Off by default.
+    STRICT_LIVE_TS_FAILOVER_OVERLAP_TRIM: bool = False
 
     # Bitrate Quality Monitoring - detect slow/degraded streams and trigger failover
     # Enable bitrate monitoring for automatic failover on degraded streams
@@ -228,6 +239,11 @@ class Settings(BaseSettings):
     # byte-resume reconnect quickly — most players give up on a silent
     # connection well before the live-tuned 15s grace period elapses.
     VOD_CHUNK_TIMEOUT_SECONDS: float = 5.0
+
+    # How long (seconds) idle cleanup keeps a direct VOD player that has stopped
+    # reading, because it's paused or its buffer is full. A disconnect still
+    # releases it right away. 0 disables this.
+    VOD_PAUSE_GRACE_SECONDS: float = 0.0
 
     # How long (seconds) a subscriber promoted to primary waits for the departing
     # primary to hand off its upstream connection before opening a new one. A new

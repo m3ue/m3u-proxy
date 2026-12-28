@@ -16,6 +16,19 @@ def test_redacts_full_urls():
     assert "****" in _scrub(text)
 
 
+def test_redacts_percent_encoded_url_in_access_log_path():
+    """Rewritten proxy links carry the provider URL percent-encoded in ?url=,
+    which the plain URL pattern doesn't match."""
+    path = (
+        "/hls/s1/key?url=https%3A%2F%2Fkeys.example%2Fk%3Ftoken%3Dsecret123"
+        "&client_id=c1&sig=abc"
+    )
+    result = _scrub(path)
+    assert "secret123" not in result
+    assert "keys.example" not in result
+    assert result == "/hls/s1/key?url=****&client_id=c1&sig=abc"
+
+
 def test_redacts_plex_token_header_outside_url():
     """The exact field bug: X-Plex-Token as a raw FFmpeg -headers argument, not
     part of any URL, so whole-URL redaction alone can't catch it."""

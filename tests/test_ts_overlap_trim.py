@@ -9,6 +9,7 @@ receives one continuous byte stream with no jump-back.
 
 import os
 
+import httpx
 import pytest
 
 from stream_manager import StreamManager
@@ -515,3 +516,233 @@ async def test_trimmed_splice_heals_a_torn_packet(monkeypatch):
     received = await _run_reconnect(monkeypatch, first, second, strict=True)
 
     assert received == stream
+
+
+# ---------------------------------------------------------------------------
+# Failover between accounts of one provider (#104)
+# ---------------------------------------------------------------------------
+
+BACKUP_URL = "http://backup.example.com/live/channel.ts"
+
+
+def _iter_then_manual_failover(data: bytes, manager, stream_ids: list, at_chunk: int):
+    """Serve `data` and trigger the API's manual failover while serving chunk at_chunk.
+
+    The generator sees the failover after receiving that chunk and drops it, so
+    the client has exactly the chunks before it.
+    """
+
+    class _Iter:
+        def __init__(self):
+            self._offset = 0
+            self._served = 0
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            if self._offset >= len(data):
+                raise StopAsyncIteration
+            if self._served == at_chunk:
+                await manager._try_update_failover_url(stream_ids[0], "manual")
+            chunk = data[self._offset : self._offset + CHUNK_SIZE]
+            self._offset += CHUNK_SIZE
+            self._served += 1
+            return chunk
+
+    return _Iter()
+
+
+def _iter_bytes_then_protocol_error(data: bytes):
+    """Serve `data`, then fail the way a provider closing mid-response does."""
+    inner = _iter_bytes_then_stop(data)
+
+    class _Iter:
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            try:
+                return await inner.__anext__()
+            except StopAsyncIteration:
+                raise httpx.RemoteProtocolError("peer closed connection") from None
+
+    return _Iter()
+
+
+async def _run_failover(
+    monkeypatch,
+    first,
+    second,
+    *,
+    trim_failover,
+    prebuffer=0,
+    manual_at=None,
+    backup_iters=None,
+    retries=0,
+):
+    manager = StreamManager()
+
+    monkeypatch.setattr("config.settings.STRICT_LIVE_TS", True)
+    monkeypatch.setattr("config.settings.STRICT_LIVE_TS_PREBUFFER_SIZE", prebuffer)
+    monkeypatch.setattr("config.settings.STREAM_RETRY_ATTEMPTS", retries)
+    monkeypatch.setattr("config.settings.STREAM_RETRY_DELAY", 0.01)
+    monkeypatch.setattr("config.settings.LIVE_SILENT_RECONNECT_MIN_CHUNKS", 5)
+    monkeypatch.setattr("config.settings.LIVE_CHUNK_TIMEOUT_SECONDS", 1.0)
+    monkeypatch.setattr(
+        "config.settings.STRICT_LIVE_TS_FAILOVER_OVERLAP_TRIM", trim_failover
+    )
+
+    stream_ids = [
+        await manager.get_or_create_stream(
+            "http://provider.example.com/live/channel.ts", [BACKUP_URL]
+        )
+    ]
+    first_iter = (
+        _iter_then_manual_failover(first, manager, stream_ids, manual_at)
+        if manual_at is not None
+        else _iter_bytes_then_stop(first)
+    )
+    if backup_iters is None:
+        backup_iters = [_iter_bytes_then_stop(second)]
+    responses = [
+        _response_from_iter(first_iter),
+        *(_response_from_iter(it) for it in backup_iters),
+        _response_from_iter(_iter_bytes_then_stop(b"")),
+    ]
+    requested = []
+
+    async def fake_stream(method, url, headers=None, follow_redirects=True):
+        requested.append(url)
+        return _MockStreamCM(responses[min(len(requested) - 1, len(responses) - 1)])
+
+    monkeypatch.setattr(manager.live_stream_client, "stream", fake_stream)
+
+    response = await manager.stream_continuous_direct(stream_ids[0], "test_client")
+    received = b"".join(await _collect(response))
+    assert requested[1] == BACKUP_URL
+    return received
+
+
+@pytest.mark.asyncio
+async def test_failover_trims_replayed_overlap_when_enabled(monkeypatch):
+    stream = _payload(CHUNK_SIZE * 20)
+    cut = CHUNK_SIZE * 10
+    # The backup account starts ~3.5 chunks behind what the client already has
+    first, second = stream[:cut], stream[cut - 115_000 :]
+
+    received = await _run_failover(monkeypatch, first, second, trim_failover=True)
+
+    assert received == stream
+
+
+@pytest.mark.asyncio
+async def test_failover_does_not_trim_by_default(monkeypatch):
+    stream = _payload(CHUNK_SIZE * 20)
+    cut = CHUNK_SIZE * 10
+    first, second = stream[:cut], stream[cut - 115_000 :]
+
+    received = await _run_failover(monkeypatch, first, second, trim_failover=False)
+
+    assert received == first + second
+
+
+@pytest.mark.asyncio
+async def test_failover_trim_is_not_bypassed_by_the_prebuffer(monkeypatch):
+    """Strict mode pre-buffers a new connection straight to the client; while a
+    trim is pending that would send the replayed overlap past the trimmer."""
+    stream = _payload(CHUNK_SIZE * 20)
+    cut = CHUNK_SIZE * 10
+    first, second = stream[:cut], stream[cut - 115_000 :]
+
+    received = await _run_failover(
+        monkeypatch, first, second, trim_failover=True, prebuffer=CHUNK_SIZE * 4
+    )
+
+    assert received == stream
+
+
+@pytest.mark.asyncio
+async def test_failover_without_overlap_forwards_the_replacement(monkeypatch):
+    first = _payload(CHUNK_SIZE * 10)
+    second = _payload(CHUNK_SIZE * 10)
+    monkeypatch.setattr("config.settings.STRICT_LIVE_TS_OVERLAP_MAX_SEARCH_SIZE", 65536)
+
+    received = await _run_failover(monkeypatch, first, second, trim_failover=True)
+
+    assert received == first + second
+
+
+@pytest.mark.asyncio
+async def test_manual_failover_trims_replayed_overlap(monkeypatch):
+    """A manual account switch through the failover API, mid-stream."""
+    stream = _payload(CHUNK_SIZE * 24)
+    delivered = CHUNK_SIZE * 8
+    first = stream[: CHUNK_SIZE * 12]
+    second = stream[delivered - 115_000 :]
+
+    received = await _run_failover(
+        monkeypatch, first, second, trim_failover=True, manual_at=8
+    )
+
+    assert received == stream
+
+
+@pytest.mark.asyncio
+async def test_retry_mid_search_drops_the_dead_connections_held_bytes(monkeypatch):
+    """The backup dies partway through a packet while the search is still
+    holding its data, and the retry is forwarded unmatched. Only the retry's
+    data reaches the client, packet-aligned: the dead connection's held bytes
+    are not spliced in front of it."""
+    first = _ts_stream(6_000)
+    # Same clock, 2s behind, different bytes: held until it passes the splice
+    dead = _ts_stream(1_000, start_pcr=900_000 + 4_000 * TICKS_PER_PACKET)
+    dead = dead[: 999 * TS + 77]
+    retry = _ts_stream(4_000, start_pcr=900_000 + 4_000 * TICKS_PER_PACKET)
+
+    received = await _run_failover(
+        monkeypatch,
+        first,
+        None,
+        trim_failover=True,
+        backup_iters=[
+            _iter_bytes_then_protocol_error(dead),
+            _iter_bytes_then_stop(retry),
+        ],
+        retries=3,
+    )
+
+    assert received[: len(first)] == first
+    spliced = received[len(first) :]
+    assert len(spliced) == len(retry)
+    assert all(received[i] == 0x47 for i in range(0, len(received), TS))
+    assert _flagged_pids(spliced) == [0x100]
+
+
+@pytest.mark.asyncio
+async def test_failover_trim_on_ts_leaves_no_discontinuity_marker(monkeypatch):
+    stream = _ts_stream(8_000)
+    cut = 6_000 * TS
+    # The backup account starts 2s (2000 packets) behind
+    first, second = stream[:cut], stream[4_000 * TS :]
+
+    received = await _run_failover(monkeypatch, first, second, trim_failover=True)
+
+    assert received == stream
+    assert _flagged_pids(received) == []
+
+
+@pytest.mark.asyncio
+async def test_failover_to_an_unrelated_ts_timeline_is_released_early(monkeypatch):
+    """A backup from another provider is on its own clock: the PCR check gives
+    up long before the search limits and forwards it with a marker."""
+    first = _ts_stream(2_000)
+    second = _ts_stream(2_000, start_pcr=900_000_000)
+
+    received = await _run_failover(monkeypatch, first, second, trim_failover=True)
+
+    assert received[: len(first)] == first
+    spliced = received[len(first) :]
+    assert len(spliced) == len(second)
+    assert _flagged_pids(spliced) == [0x100]
+    assert all(received[i] == 0x47 for i in range(0, len(received), TS))

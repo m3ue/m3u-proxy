@@ -23,15 +23,17 @@ from urllib.parse import urlparse, urljoin, quote
 from datetime import datetime, timezone, timedelta
 from dataclasses import dataclass, field
 from fastapi import HTTPException
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 
 from config import settings
+from network_guard import event_hooks, fetch_options, link_guard
 from redis_config import shares_listener_with_workers
 from ts_overlap import OverlapTrimmer, TRIM_MATCHED, TRIM_NO_MATCH
 from ts_canonicalizer import TSCanonicalizer, TSCanonicalizationError
 from url_signing import (
     ROLE_DASH_BASE,
     ROLE_DASH_FILE,
+    ROLE_HLS_KEY,
     ROLE_HLS_SEGMENT,
     hls_playlist_role,
     sign_url,
@@ -145,6 +147,8 @@ class StreamInfo:
     # reverts to, since it need not be in the static list (see _revert_stale_sticky_origin)
     resolved_entry_url: Optional[str] = field(default=None, repr=False)
     headers: Dict[str, str] = field(default_factory=dict)
+    # Origins reachable on private addresses; None = no restriction (see network_guard)
+    private_origins: Optional[List[str]] = None
     # Transcoding configuration
     is_transcoded: bool = False
     # Server-assigned ownership, never hydrated from request metadata.
@@ -205,6 +209,10 @@ class ProxyStats:
     failover_stats: Dict = field(default_factory=dict)
 
 
+# Upper bound for a relayed HLS key response (an AES-128 key is 16 bytes)
+MAX_HLS_KEY_BYTES = 64 * 1024
+
+
 class M3U8Processor:
     def __init__(
         self,
@@ -214,6 +222,7 @@ class M3U8Processor:
         original_url: Optional[str] = None,
         parent_stream_id: Optional[str] = None,
         stream_id: str = "",
+        private_origins: Optional[List[str]] = None,
     ):
         self.base_url = base_url
         self.client_id = client_id
@@ -222,6 +231,8 @@ class M3U8Processor:
         self.parent_stream_id = parent_stream_id
         # The stream whose route serves the rewritten links; signatures are bound to it
         self.stream_id = stream_id
+        # The stream's restriction, which every link carries
+        self.private_origins = private_origins
 
     def process_playlist(
         self, content: str, base_proxy_url: str, original_base_url: Optional[str] = None
@@ -230,24 +241,40 @@ class M3U8Processor:
         try:
             playlist = m3u8.loads(content, uri=original_base_url or self.original_url)
 
-            # Handle both variant playlists (master) and media playlists
+            # Each URI is routed by the tag it came from, not by its file
+            # extension: a variant named "variant?channel=1" is still a playlist,
+            # and a key or I-frame playlist URI is never a media segment.
             if playlist.is_variant:
                 for variant in playlist.playlists:
-                    variant.uri = self._rewrite_url(
+                    variant.uri = self._playlist_url(
                         variant.absolute_uri, base_proxy_url
                     )
                 for media in playlist.media:
                     if media.uri:
-                        media.uri = self._rewrite_url(
+                        media.uri = self._playlist_url(
                             media.absolute_uri, base_proxy_url
                         )
+                for iframe in playlist.iframe_playlists:
+                    if iframe.uri:
+                        iframe.uri = self._playlist_url(
+                            iframe.absolute_uri, base_proxy_url
+                        )
+                self._rewrite_keys(playlist.session_keys, base_proxy_url)
             else:
-                # Track init_section objects we've already rewritten — the same
+                # Track init_section objects we've already rewritten. The same
                 # Initialization object is shared across all segments that follow
                 # an EXT-X-MAP declaration, so we must rewrite each one only once.
                 seen_init_sections = set()
                 for segment in playlist.segments:
-                    segment.uri = self._rewrite_url(
+                    # Kept from the extension-based rewrite: some providers list
+                    # child .m3u8 playlists as media entries, and those only play
+                    # when proxied as playlists.
+                    if segment.absolute_uri.split("?", 1)[0].lower().endswith(".m3u8"):
+                        segment.uri = self._playlist_url(
+                            segment.absolute_uri, base_proxy_url
+                        )
+                        continue
+                    segment.uri = self._segment_url(
                         segment.absolute_uri, base_proxy_url
                     )
                     init_section = getattr(segment, "init_section", None)
@@ -256,7 +283,7 @@ class M3U8Processor:
                         and getattr(init_section, "uri", None)
                         and id(init_section) not in seen_init_sections
                     ):
-                        init_section.uri = self._rewrite_url(
+                        init_section.uri = self._segment_url(
                             init_section.absolute_uri, base_proxy_url
                         )
                         seen_init_sections.add(id(init_section))
@@ -274,10 +301,13 @@ class M3U8Processor:
                         getattr(seg_map, "uri", None)
                         and id(seg_map) not in seen_init_sections
                     ):
-                        seg_map.uri = self._rewrite_url(
+                        seg_map.uri = self._segment_url(
                             seg_map.absolute_uri, base_proxy_url
                         )
                         seen_init_sections.add(id(seg_map))
+
+                # Segments share these Key objects, so each is rewritten once here.
+                self._rewrite_keys(playlist.keys, base_proxy_url)
 
             return playlist.dumps()
         except Exception as e:
@@ -298,28 +328,48 @@ class M3U8Processor:
             return "mp4"
         return "ts"
 
-    def _rewrite_url(self, original_url: str, base_proxy_url: str) -> str:
-        """Rewrites a URL to point to the proxy, encoding and signing the original URL."""
-        encoded_url = quote(original_url, safe="")
-        # Check path only — strip query params to handle URLs like *.m3u8?location=ABC123
-        path = original_url.split("?", 1)[0].lower()
-        if path.endswith(".m3u8"):
-            # For variant playlists, include parent stream ID
-            signature = sign_url(
-                original_url,
-                stream_id=self.stream_id,
-                role=hls_playlist_role(self.parent_stream_id),
-            )
-            parent_param = (
-                f"&parent={self.parent_stream_id}" if self.parent_stream_id else ""
-            )
-            return f"{base_proxy_url}/playlist.m3u8?url={encoded_url}&client_id={self.client_id}{parent_param}&sig={signature}"
+    def _rewrite_keys(self, keys, base_proxy_url: str) -> None:
+        """Route EXT-X-KEY / EXT-X-SESSION-KEY URIs through the signed key route.
 
-        kind = self._segment_kind(original_url)
-        signature = sign_url(
-            original_url, stream_id=self.stream_id, role=ROLE_HLS_SEGMENT
+        Only http(s) keys are fetched by the player itself. Others, such as
+        FairPlay's skd:// or a data: URI, are left for the player's own handling.
+        """
+        for key in keys:
+            if not key or not key.uri:
+                continue
+            absolute = key.absolute_uri
+            if urlparse(absolute).scheme.lower() not in ("http", "https"):
+                continue
+            key.uri = self._signed_url(f"{base_proxy_url}/key", absolute, ROLE_HLS_KEY)
+
+    def _playlist_url(self, original_url: str, base_proxy_url: str) -> str:
+        """Proxy URL for a child playlist (variant, rendition or I-frame)."""
+        # The signature covers `parent` through the role.
+        return self._signed_url(
+            f"{base_proxy_url}/playlist.m3u8",
+            original_url,
+            hls_playlist_role(self.parent_stream_id),
+            extra=f"&parent={self.parent_stream_id}" if self.parent_stream_id else "",
         )
-        return f"{base_proxy_url}/segment.{kind}?url={encoded_url}&client_id={self.client_id}&sig={signature}"
+
+    def _segment_url(self, original_url: str, base_proxy_url: str) -> str:
+        """Proxy URL for a media segment or EXT-X-MAP initialization section."""
+        kind = self._segment_kind(original_url)
+        return self._signed_url(
+            f"{base_proxy_url}/segment.{kind}", original_url, ROLE_HLS_SEGMENT
+        )
+
+    def _signed_url(
+        self, route: str, original_url: str, role: str, extra: str = ""
+    ) -> str:
+        encoded_url = quote(original_url, safe="")
+        guard = link_guard(original_url, self.private_origins)
+        if guard:
+            extra += f"&guard={guard}"
+        signature = sign_url(
+            original_url, stream_id=self.stream_id, role=role, guard=guard
+        )
+        return f"{route}?url={encoded_url}&client_id={self.client_id}{extra}&sig={signature}"
 
 
 class DashProcessor:
@@ -329,11 +379,13 @@ class DashProcessor:
     frequently URL *templates* (containing $Number$/$Time$/$RepresentationID$
     placeholders) rather than fully-resolved URLs, so they can't be rewritten
     into an opaque `?url=` query param the way HLS segments are. Instead this
-    rewrites only the manifest's BaseURL (inserting one if none exists) to
-    point at a proxy "directory" route. Per RFC 3986 relative-reference
+    rewrites every BaseURL, at each MPD/Period/AdaptationSet/Representation
+    level, to a proxy "directory" route for its fully resolved upstream URL
+    (and gives the MPD one if it has none). Per RFC 3986 relative-reference
     resolution, DASH clients resolve every relative SegmentTemplate/SegmentList
-    path against that BaseURL, so they end up requesting the proxy directly
-    without any per-segment rewriting being necessary.
+    path against that BaseURL, so they end up requesting the proxy directly.
+    Only references that would not resolve into the proxy (absolute,
+    root-relative or "../" ones) are rewritten individually.
     """
 
     def __init__(
@@ -343,6 +395,7 @@ class DashProcessor:
         user_agent: Optional[str] = None,
         original_url: Optional[str] = None,
         stream_id: str = "",
+        private_origins: Optional[List[str]] = None,
     ):
         self.base_url = base_url
         self.client_id = client_id
@@ -351,6 +404,8 @@ class DashProcessor:
         self.is_encrypted = False
         # The stream whose route serves the rewritten links; signatures are bound to it
         self.stream_id = stream_id
+        # The stream's restriction, which every link carries
+        self.private_origins = private_origins
 
     @staticmethod
     def encode_base(absolute_base_url: str) -> str:
@@ -364,26 +419,39 @@ class DashProcessor:
         return base64.urlsafe_b64decode(padded.encode()).decode()
 
     @staticmethod
-    def sign_base(absolute_base_url: str, stream_id: str) -> str:
-        """Encode an upstream directory URL plus its signature as one path segment
-        (`{encoded}.{signature}`; '.' never appears in URL-safe base64)."""
+    def sign_base(
+        absolute_base_url: str, stream_id: str, guard: Optional[str] = None
+    ) -> str:
+        """Encode an upstream directory URL plus its signature, and its guard if it has
+        one, as one path segment (`{encoded}.{signature}[.{guard}]`; '.' never appears
+        in URL-safe base64)."""
         encoded = DashProcessor.encode_base(absolute_base_url)
         signature = sign_url(
-            absolute_base_url, stream_id=stream_id, role=ROLE_DASH_BASE
+            absolute_base_url, stream_id=stream_id, role=ROLE_DASH_BASE, guard=guard
         )
-        return f"{encoded}.{signature}"
+        return ".".join(filter(None, (encoded, signature, guard)))
+
+    @staticmethod
+    def base_guard(token: str) -> Optional[str]:
+        """The guard in a token, which verify_base has to accept first."""
+        return ".".join(token.split(".")[2:]) or None
 
     @staticmethod
     def verify_base(token: str, stream_id: str) -> Optional[str]:
         """Reverse of sign_base. Returns the upstream base URL, or None when the
         token is malformed or its signature does not match."""
-        encoded, _, signature = token.partition(".")
+        encoded, _, rest = token.partition(".")
+        signature = rest.partition(".")[0]
         try:
             absolute_base_url = DashProcessor.decode_base(encoded)
         except ValueError:
             return None
         if not verify_url(
-            absolute_base_url, signature, stream_id=stream_id, role=ROLE_DASH_BASE
+            absolute_base_url,
+            signature,
+            stream_id=stream_id,
+            role=ROLE_DASH_BASE,
+            guard=DashProcessor.base_guard(token),
         ):
             return None
         return absolute_base_url
@@ -391,13 +459,15 @@ class DashProcessor:
     def _rewrite_absolute_url(self, absolute_url: str, base_proxy_url: str) -> str:
         # Fully-qualified SegmentList <SegmentURL> entries are explicit URIs the
         # player fetches verbatim - exactly like an HLS segment line - so this
-        # is byte-for-byte the HLS rewrite (M3U8Processor._rewrite_url):
-        # ?url=<encoded>&client_id=<id>&sig=<signature>.
+        # is byte-for-byte the HLS rewrite (M3U8Processor._signed_url):
+        # ?url=<encoded>&client_id=<id>[&guard=<guard>]&sig=<signature>.
         encoded_url = quote(absolute_url, safe="")
+        guard = link_guard(absolute_url, self.private_origins)
+        extra = f"&guard={guard}" if guard else ""
         signature = sign_url(
-            absolute_url, stream_id=self.stream_id, role=ROLE_DASH_FILE
+            absolute_url, stream_id=self.stream_id, role=ROLE_DASH_FILE, guard=guard
         )
-        return f"{base_proxy_url}/file?url={encoded_url}&client_id={self.client_id}&sig={signature}"
+        return f"{base_proxy_url}/file?url={encoded_url}&client_id={self.client_id}{extra}&sig={signature}"
 
     def _rewrite_base(self, absolute_base_url: str, base_proxy_url: str) -> str:
         # The ONE place DASH cannot match HLS: SegmentTemplate entries are
@@ -406,12 +476,17 @@ class DashProcessor:
         # string - so client_id cannot ride in the query the way it does on an
         # HLS segment line. It goes in the path instead (a path segment is
         # always preserved), so every resolved segment URL still carries it.
-        return f"{base_proxy_url}/segment/{quote(self.client_id, safe='')}/{self.sign_base(absolute_base_url, self.stream_id)}/"
+        token = self.sign_base(
+            absolute_base_url,
+            self.stream_id,
+            link_guard(absolute_base_url, self.private_origins),
+        )
+        return f"{base_proxy_url}/segment/{quote(self.client_id, safe='')}/{token}/"
 
     def process_manifest(
         self, content: str, base_proxy_url: str, original_base_url: Optional[str] = None
     ) -> str:
-        """Parse MPD XML and rewrite BaseURL / absolute segment references."""
+        """Parse MPD XML and rewrite BaseURL and segment references."""
         try:
             manifest_base = original_base_url or self.original_url
             root = ET.fromstring(content)
@@ -428,42 +503,160 @@ class DashProcessor:
             if root.find(f".//{qn('ContentProtection')}") is not None:
                 self.is_encrypted = True
 
-            found_base_url = False
-            for base_elem in root.iter(qn("BaseURL")):
-                text = (base_elem.text or "").strip()
-                if not text:
-                    continue
-                absolute = urljoin(manifest_base, text)
-                if text.lower().startswith(("http://", "https://")):
-                    base_elem.text = self._rewrite_base(absolute, base_proxy_url)
-                else:
-                    base_elem.text = self._rewrite_base(absolute, base_proxy_url)
-                found_base_url = True
-
-            if not found_base_url:
-                # No BaseURL anywhere in the manifest - relative SegmentTemplate/
-                # SegmentList entries resolve against the manifest's own request
-                # URI per the DASH spec, so inject one pointing back at the proxy.
+            # Elements without a BaseURL of their own resolve against the MPD's.
+            # Without one that would be the proxy's manifest URL, so give the MPD
+            # one for the manifest's own location.
+            if not any(child.tag == qn("BaseURL") for child in root):
                 new_base = ET.Element(qn("BaseURL"))
-                new_base.text = self._rewrite_base(manifest_base, base_proxy_url)
+                new_base.text = manifest_base
                 root.insert(0, new_base)
 
-            # Absolute (fully-qualified) segment references bypass BaseURL
-            # resolution entirely, so rewrite those individually.
-            for tag in ("SegmentURL", "Initialization"):
-                for elem in root.iter(qn(tag)):
-                    for attr in ("media", "sourceURL", "index"):
-                        value = elem.get(attr)
-                        if value and value.lower().startswith(("http://", "https://")):
-                            elem.set(
-                                attr, self._rewrite_absolute_url(value, base_proxy_url)
-                            )
+            self._rewrite_level(root, [(manifest_base, None)], base_proxy_url, qn)
 
             xml_bytes = ET.tostring(root, encoding="unicode")
             return f'<?xml version="1.0" encoding="UTF-8"?>\n{xml_bytes}'
         except ET.ParseError as e:
             logger.error(f"Error processing DASH manifest: {e}")
             return content
+
+    # Levels that can carry their own BaseURL below the MPD, outermost first.
+    _BASE_LEVELS = ("Period", "AdaptationSet", "Representation")
+    _TEMPLATE_ATTRS = ("media", "initialization", "index", "bitstreamSwitching")
+
+    def _rewrite_level(
+        self,
+        elem: ET.Element,
+        parent_bases: List[tuple],
+        base_proxy_url: str,
+        qn: Callable[[str], str],
+    ) -> None:
+        """Rewrite one level's BaseURLs and segment references, then its children.
+
+        `parent_bases` are the upstream (url, serviceLocation) alternatives in
+        effect for this element. A relative BaseURL resolves against each of
+        them, so the proxy writes one absolute BaseURL per resulting choice and
+        no level depends on the player resolving against a proxy path.
+        """
+        bases = parent_bases
+        # An empty BaseURL is a relative reference to the parent's base, so it
+        # is rewritten like any other rather than left to resolve against the
+        # proxy's manifest URL.
+        own = [child for child in elem if child.tag == qn("BaseURL")]
+        if own:
+            bases = []
+            for base_elem in own:
+                text = (base_elem.text or "").strip()
+                location = base_elem.get("serviceLocation")
+                if urlparse(text).scheme:
+                    resolved = [(text, location)]
+                else:
+                    # With several parent hosts, the parent's location is what
+                    # tells the resulting choices apart.
+                    several = len(parent_bases) > 1
+                    resolved = [
+                        (
+                            urljoin(parent_url, text),
+                            (parent_location or location)
+                            if several
+                            else (location or parent_location),
+                        )
+                        for parent_url, parent_location in parent_bases
+                    ]
+                index = list(elem).index(base_elem)
+                elem.remove(base_elem)
+                for offset, (url, resolved_location) in enumerate(resolved):
+                    copy = ET.Element(base_elem.tag, dict(base_elem.attrib))
+                    if resolved_location and len(resolved) > 1:
+                        copy.set("serviceLocation", resolved_location)
+                    copy.text = self._rewrite_base(url, base_proxy_url)
+                    copy.tail = base_elem.tail
+                    elem.insert(index + offset, copy)
+                bases.extend(resolved)
+
+        self._rewrite_segment_refs(elem, bases[0][0], base_proxy_url, qn)
+
+        levels = {qn(tag) for tag in self._BASE_LEVELS}
+        for child in elem:
+            if child.tag in levels:
+                self._rewrite_level(child, bases, base_proxy_url, qn)
+
+    def _rewrite_segment_refs(
+        self,
+        elem: ET.Element,
+        upstream_base: str,
+        base_proxy_url: str,
+        qn: Callable[[str], str],
+    ) -> None:
+        """Route this level's segment references through the proxy where needed.
+
+        A plain relative reference already resolves against the rewritten
+        BaseURL and is left alone. An absolute one would send the player straight
+        to the provider. A root-relative or "../" one would resolve out of the
+        signed proxy path; it is rewritten when no deeper level sets its own
+        BaseURL, since those change what the player resolves it against.
+        """
+        # Empty BaseURLs don't change the base, so they don't count here either.
+        levels = {qn(tag) for tag in self._BASE_LEVELS}
+        nested_base = any(
+            descendant.tag == qn("BaseURL") and (descendant.text or "").strip()
+            for child in elem
+            if child.tag in levels
+            for descendant in child.iter()
+        )
+
+        def target(value: Optional[str]) -> Optional[str]:
+            if not value:
+                return None
+            if value.lower().startswith(("http://", "https://")):
+                return value
+            path = value.split("?", 1)[0]
+            if not nested_base and (path.startswith("/") or ".." in path.split("/")):
+                return urljoin(upstream_base, value)
+            return None
+
+        for template in elem.findall(qn("SegmentTemplate")):
+            for attr in self._TEMPLATE_ATTRS:
+                absolute = target(template.get(attr))
+                if absolute:
+                    template.set(attr, self._rewrite_template(absolute, base_proxy_url))
+
+        files = [
+            (child, attr)
+            for container in ("SegmentTemplate", "SegmentList", "SegmentBase")
+            for parent in elem.findall(qn(container))
+            for child in parent
+            for tag, attrs in (
+                ("Initialization", ("sourceURL",)),
+                ("RepresentationIndex", ("sourceURL",)),
+                ("SegmentURL", ("media", "index")),
+            )
+            if child.tag == qn(tag)
+            for attr in attrs
+        ]
+        for child, attr in files:
+            absolute = target(child.get(attr))
+            if absolute:
+                child.set(attr, self._rewrite_absolute_url(absolute, base_proxy_url))
+
+    def _rewrite_template(self, absolute_template: str, base_proxy_url: str) -> str:
+        """Rewrite an absolute SegmentTemplate URL onto a signed proxy base.
+
+        The player must still expand $Number$/$Time$/... and keep the query, so
+        only the directory before the first placeholder or query moves into the
+        signed base and the rest stays literal after it.
+        """
+        cut = len(absolute_template)
+        for marker in ("$", "?"):
+            position = absolute_template.find(marker)
+            if position != -1:
+                cut = min(cut, position)
+        parts = urlparse(absolute_template[:cut])
+        origin_length = len(f"{parts.scheme}://{parts.netloc}")
+        split = max(absolute_template.rfind("/", 0, cut) + 1, origin_length)
+        directory = absolute_template[:split]
+        if not directory.endswith("/"):
+            directory += "/"
+        return self._rewrite_base(directory, base_proxy_url) + absolute_template[split:]
 
 
 # Chunks (32 KB each) kept for a client of a shared direct stream that is reading
@@ -625,6 +818,8 @@ class StreamManager:
         # Key: connection_id (unique per streaming request), Value: asyncio.Event that gets set when stream should stop
         # Changed from client_id to connection_id to fix race condition when clients make concurrent connections
         self.connection_cancel_events: Dict[str, asyncio.Event] = {}
+        # A seek can replace a paused range while it still has a write pending.
+        self._vod_writes: Dict[str, datetime] = {}  # connection_id -> write start
 
         # Direct stream broadcasting — shares one upstream connection across multiple clients.
         # For non-transcoded live streams, the first client ("primary") reads from the provider
@@ -689,17 +884,18 @@ class StreamManager:
         # Optimized HTTP clients with connection pooling
         # VOD Client: Handles Video On Demand streams with extended timeouts
         # - read: Tolerates upstream CDN stalls and re-buffering up to 5 minutes
-        # - write: Allows clients to pause content for up to 1 hour without losing session
+        # - write: Timeout for sending requests to the provider
         # - pool: Standard pool timeout to prevent connection exhaustion
         self.http_client = httpx.AsyncClient(
             timeout=httpx.Timeout(
                 connect=settings.DEFAULT_CONNECTION_TIMEOUT,  # Fail fast if upstream is down
                 read=settings.VOD_READ_TIMEOUT,  # Allow upstream stalls/CDN delays
-                write=settings.VOD_WRITE_TIMEOUT,  # Allow extended client pause periods
+                write=settings.VOD_WRITE_TIMEOUT,
                 pool=10.0,  # Standard pool timeout
             ),
             follow_redirects=True,
             max_redirects=10,
+            event_hooks=event_hooks(),
             limits=httpx.Limits(
                 max_keepalive_connections=20, max_connections=100, keepalive_expiry=30.0
             ),
@@ -721,6 +917,7 @@ class StreamManager:
             ),
             follow_redirects=True,
             max_redirects=10,
+            event_hooks=event_hooks(),
             limits=httpx.Limits(
                 max_keepalive_connections=10, max_connections=50, keepalive_expiry=30.0
             ),
@@ -966,6 +1163,7 @@ class StreamManager:
         end_session_on_reconnect: Optional[bool] = None,
         single_recovery_per_exit: Optional[bool] = None,
         identity_salt: Optional[str] = None,
+        private_origins: Optional[List[str]] = None,
     ) -> str:
         """Get or create a stream and return its ID
 
@@ -991,6 +1189,8 @@ class StreamManager:
             silent_close_retry_window: Override the same-URL retry window (s) on a live silent close (0 = off)
             end_session_on_reconnect: End direct-live HTTP bodies before replacing the upstream (None = ENV)
             single_recovery_per_exit: Skip post-loop reclassification of handled exits (None = ENV)
+            private_origins: Origins reachable on private addresses, all others being refused
+                (None = no restriction)
         """
         # Resolve nullable overrides once. Never change a running stream's policy.
         live_direct = (
@@ -1043,6 +1243,14 @@ class StreamManager:
             stream_id = hashlib.md5(
                 f"{stream_id}|live-recovery|{int(end_session)}|{int(single_recovery)}".encode()
             ).hexdigest()
+
+        parent = self.streams.get(parent_stream_id) if parent_stream_id else None
+        # A parent that is gone leaves the restriction its variant's link carried
+        if parent is not None and parent.private_origins is not None:
+            private_origins = parent.private_origins
+        # Never shared with an owner who may reach private addresses
+        if private_origins is not None:
+            stream_id = hashlib.md5(f"{stream_id}|public-only".encode()).hexdigest()
 
         # Private composition identities must never expose the raw input.
         if identity_salt:
@@ -1129,6 +1337,7 @@ class StreamManager:
                 is_variant_stream=is_variant,
                 metadata=metadata or {},
                 headers=headers or {},
+                private_origins=private_origins,
                 is_transcoded=is_transcoded,
                 transcode_profile=transcode_profile,
                 transcode_ffmpeg_args=transcode_ffmpeg_args or [],
@@ -1267,6 +1476,9 @@ class StreamManager:
             client_info = self.clients[client_id]
             stream_id = client_info.stream_id
 
+            effective_conn_id = connection_id or client_info.active_connection_id
+            self._vod_writes.pop(effective_conn_id, None)
+
             # Check if this cleanup request is for the current active connection
             # If connection_id is provided but doesn't match, skip cleanup to prevent
             # race condition where an old connection cleans up a new one
@@ -1281,7 +1493,6 @@ class StreamManager:
                 return
 
             # Signal the streaming generator to stop
-            effective_conn_id = connection_id or client_info.active_connection_id
             if connection_id and connection_id in self.connection_cancel_events:
                 self.connection_cancel_events[connection_id].set()
                 logger.info(
@@ -1986,7 +2197,11 @@ class StreamManager:
                 f"for stream {stream_id} to {active_url}"
             )
             ctx = client_to_use.stream(
-                "GET", active_url, headers=headers, follow_redirects=True
+                "GET",
+                active_url,
+                headers=headers,
+                follow_redirects=True,
+                **fetch_options(stream_info),
             )
             if asyncio.iscoroutine(ctx):
                 ctx = await ctx
@@ -2537,6 +2752,10 @@ class StreamManager:
                 and settings.STRICT_LIVE_TS_OVERLAP_TRIM
                 else None
             )
+            # What armed the pending trim, for the log line, and the failover
+            # count at the last connection (a pass with the same count is a retry).
+            overlap_trim_cause = "silent reconnect"
+            last_failover_count = 0
             broke_for_failover = (
                 False  # True when inner loop broke due to failover_event detection
             )
@@ -2616,6 +2835,24 @@ class StreamManager:
                     # this only triggers for failovers (failover_count > 0).
                     if failover_count > 0:
                         mark_discontinuity = True
+                    # Every new connection gets a fresh search. Bytes still held
+                    # from a connection that died mid-search would otherwise be
+                    # spliced to the next one inside the search buffer, out of
+                    # packet alignment, with its time counting against MAX_WAIT;
+                    # the next connection replays them anyway. A replacement
+                    # account (or a retry of one) often replays what the client
+                    # already has, so failovers are searched too when enabled.
+                    if overlap_trimmer is not None:
+                        rearm_failover = (
+                            settings.STRICT_LIVE_TS_FAILOVER_OVERLAP_TRIM
+                            and failover_count > 0
+                        )
+                        if (
+                            rearm_failover or overlap_trimmer.pending
+                        ) and overlap_trimmer.arm():
+                            if failover_count > last_failover_count:
+                                overlap_trim_cause = "failover"
+                        last_failover_count = failover_count
 
                     try:
                         # Get current URL (may have changed due to failover)
@@ -2683,7 +2920,11 @@ class StreamManager:
 
                         # Get the stream context manager
                         stream_context = client_to_use.stream(
-                            "GET", active_url, headers=headers, follow_redirects=True
+                            "GET",
+                            active_url,
+                            headers=headers,
+                            follow_redirects=True,
+                            **fetch_options(stream_info),
                         )
                         # If the client returned a coroutine (test stub), await it to get the context manager
                         if asyncio.iscoroutine(stream_context):
@@ -2757,11 +2998,17 @@ class StreamManager:
                         # Pre-buffering for Strict Live TS Mode
                         # Skip pre-buffer on silent reconnects to avoid replaying upstream
                         # rolling-buffer data that was already sent to the client.
+                        # Also skipped while an overlap trim is pending: pre-buffered
+                        # chunks go straight to the client, past the trimmer, and the
+                        # trimmer already holds data until it knows where to resume.
                         target_prebuffer = (
                             settings.STRICT_LIVE_TS_PREBUFFER_SIZE
                             if strict_mode_enabled
                             and stream_info.is_live_continuous
                             and not skip_prebuffer
+                            and not (
+                                overlap_trimmer is not None and overlap_trimmer.pending
+                            )
                             else 0
                         )
                         skip_prebuffer = False
@@ -3112,12 +3359,12 @@ class StreamManager:
                                     mark_discontinuity = False
                                     logger.info(
                                         f"STRICT MODE: Trimmed {overlap_trimmer.last_trimmed_bytes} bytes of replayed "
-                                        f"overlap after silent reconnect for stream {stream_id}, client {client_id} "
+                                        f"overlap after {overlap_trim_cause} for stream {stream_id}, client {client_id} "
                                         f"({self._describe_trim(overlap_trimmer)})"
                                     )
                                 elif trim_result == TRIM_NO_MATCH:
                                     logger.info(
-                                        f"STRICT MODE: No overlap found after silent reconnect for stream {stream_id}, "
+                                        f"STRICT MODE: No overlap found after {overlap_trim_cause} for stream {stream_id}, "
                                         f"client {client_id} ({overlap_trimmer.last_reason}; "
                                         f"{self._describe_trim(overlap_trimmer)}), "
                                         f"forwarding {len(chunk)} held bytes unchanged"
@@ -3529,6 +3776,7 @@ class StreamManager:
                                 mark_discontinuity = True
                                 if overlap_trimmer is not None:
                                     overlap_trimmer.arm()
+                                    overlap_trim_cause = "silent reconnect"
                                 chunk_count_at_last_reconnect = chunk_count
                                 continue  # Reconnect to same URL, client stays connected
                             if has_failover and failover_count < max_failovers:
@@ -3610,6 +3858,7 @@ class StreamManager:
                                 mark_discontinuity = True
                                 if overlap_trimmer is not None:
                                     overlap_trimmer.arm()
+                                    overlap_trim_cause = "silent reconnect"
                                 chunk_count_at_last_reconnect = chunk_count
                                 continue  # Reconnect to same URL, client stays connected
 
@@ -3889,6 +4138,7 @@ class StreamManager:
                                     mark_discontinuity = True
                                     if overlap_trimmer is not None:
                                         overlap_trimmer.arm()
+                                        overlap_trim_cause = "silent reconnect"
                                     chunk_count_at_last_reconnect = chunk_count
                                     continue  # Reconnect outer loop, client stays connected
                                 else:
@@ -4425,6 +4675,8 @@ class StreamManager:
         # chunks by generation, so they are never read ahead of it.
         if stream_info.is_vod or qsv_owned_input:
             body = generate_with_first_chunk()
+            if stream_info.is_vod and settings.VOD_PAUSE_GRACE_SECONDS > 0:
+                body = self._track_vod_pause(connection_id, body)
         else:
             body = self._relay_primary(connection_id, gen, first_chunk)
 
@@ -4434,6 +4686,20 @@ class StreamManager:
             media_type=content_type,
             headers=headers,
         )
+
+    async def _track_vod_pause(
+        self, connection_id: str, body: AsyncGenerator[bytes, None]
+    ) -> AsyncGenerator[bytes, None]:
+        # A paused player or a full playback buffer leaves this suspended at yield.
+        # Only that wait is recorded: a slow provider read doesn't earn the grace.
+        try:
+            async for chunk in body:
+                self._vod_writes[connection_id] = datetime.now(timezone.utc)
+                yield chunk
+                self._vod_writes.pop(connection_id, None)
+        finally:
+            self._vod_writes.pop(connection_id, None)
+            await body.aclose()
 
     async def stream_transcoded(
         self, stream_id: str, client_id: str, range_header: Optional[str] = None
@@ -5096,7 +5362,11 @@ class StreamManager:
 
             # Open new connection to failover URL
             new_response = await client_to_use.stream(
-                "GET", next_url, headers=headers, follow_redirects=True
+                "GET",
+                next_url,
+                headers=headers,
+                follow_redirects=True,
+                **fetch_options(stream_info),
             ).__aenter__()
             new_response.raise_for_status()
 
@@ -5403,6 +5673,7 @@ class StreamManager:
                             final_url,
                             parent_stream_id=parent_id,
                             stream_id=stream_id,
+                            private_origins=stream_info.private_origins,
                         )
                         processed_content = processor.process_playlist(
                             playlist_text, base_proxy_url, base_url
@@ -5449,7 +5720,9 @@ class StreamManager:
                 )
                 headers = {"User-Agent": stream_info.user_agent}
                 headers.update(stream_info.headers)
-                response = await self.http_client.get(current_url, headers=headers)
+                response = await self.http_client.get(
+                    current_url, headers=headers, **fetch_options(stream_info)
+                )
                 response.raise_for_status()
 
                 content = response.text
@@ -5495,6 +5768,7 @@ class StreamManager:
                     final_url,
                     parent_stream_id=parent_id,
                     stream_id=stream_id,
+                    private_origins=stream_info.private_origins,
                 )
                 processed_content = processor.process_playlist(
                     content, base_proxy_url, base_url
@@ -5578,7 +5852,9 @@ class StreamManager:
                 )
                 headers = {"User-Agent": stream_info.user_agent}
                 headers.update(stream_info.headers)
-                response = await self.http_client.get(current_url, headers=headers)
+                response = await self.http_client.get(
+                    current_url, headers=headers, **fetch_options(stream_info)
+                )
                 response.raise_for_status()
 
                 content = response.text
@@ -5609,6 +5885,7 @@ class StreamManager:
                     stream_info.user_agent,
                     final_url,
                     stream_id=stream_id,
+                    private_origins=stream_info.private_origins,
                 )
                 processed_content = processor.process_manifest(
                     content, base_proxy_url, base_url
@@ -5673,6 +5950,7 @@ class StreamManager:
         client_id: str,
         segment_url: str,
         range_header: Optional[str] = None,
+        guard: Optional[str] = None,
     ) -> StreamingResponse:
         """Proxy an individual DASH segment/init-section - direct pass-through with header propagation."""
         logger.info(f"Proxying DASH segment for stream {stream_id}, client {client_id}")
@@ -5695,7 +5973,11 @@ class StreamManager:
                         headers.update(stream_info.headers)
 
                     async with self.http_client.stream(
-                        "GET", segment_url, headers=headers, follow_redirects=True
+                        "GET",
+                        segment_url,
+                        headers=headers,
+                        follow_redirects=True,
+                        **fetch_options(stream_info, segment_url, guard),
                     ) as response:
                         response.raise_for_status()
                         async for chunk in response.aiter_bytes(chunk_size=32768):
@@ -5818,6 +6100,7 @@ class StreamManager:
         client_id: str,
         segment_url: str,
         range_header: Optional[str] = None,
+        guard: Optional[str] = None,
     ) -> StreamingResponse:
         """Proxy individual HLS segment - direct pass-through with automatic failover"""
         logger.info(f"Proxying HLS segment for stream {stream_id}, client {client_id}")
@@ -5862,7 +6145,11 @@ class StreamManager:
                                 bytes_served += len(chunk)
                     else:
                         async with self.http_client.stream(
-                            "GET", segment_url, headers=headers, follow_redirects=True
+                            "GET",
+                            segment_url,
+                            headers=headers,
+                            follow_redirects=True,
+                            **fetch_options(stream_info, segment_url, guard),
                         ) as response:
                             response.raise_for_status()
 
@@ -5950,6 +6237,73 @@ class StreamManager:
             },
         )
 
+    async def proxy_hls_key(
+        self,
+        stream_id: str,
+        client_id: str,
+        key_url: str,
+        guard: Optional[str] = None,
+    ) -> Response:
+        """Fetch an HLS content key (EXT-X-KEY / EXT-X-SESSION-KEY) for a player.
+
+        Read whole and returned byte for byte, and never cached. Nothing here
+        logs the key or its URL, which often carries a provider token; the
+        httpx request log and the access log rely on LOG_ANONYMIZE for that,
+        as segment URLs do.
+        """
+        # Like proxy_hls_segment, a stream this process doesn't hold (a sibling
+        # worker on the same port created it) is fetched without its headers.
+        # The signature already ties the URL to that stream, and the guard to its restriction.
+        headers = {}
+        stream_info = self.streams.get(stream_id)
+        if stream_info is not None:
+            headers["User-Agent"] = stream_info.user_agent
+            headers.update(stream_info.headers)
+        body = bytearray()
+        try:
+            async with self.http_client.stream(
+                "GET",
+                key_url,
+                headers=headers,
+                follow_redirects=True,
+                **fetch_options(stream_info, key_url, guard),
+            ) as response:
+                if response.status_code >= 400:
+                    logger.warning(
+                        f"HLS key request for stream {stream_id} failed with {response.status_code}"
+                    )
+                    # Pass auth and not-found errors through; the player can't
+                    # act on the provider's server errors.
+                    status = response.status_code if response.status_code < 500 else 502
+                    raise HTTPException(status_code=status, detail="Key unavailable")
+                async for chunk in response.aiter_bytes():
+                    body += chunk
+                    # An AES-128 key is 16 bytes; refuse to relay anything large.
+                    if len(body) > MAX_HLS_KEY_BYTES:
+                        raise HTTPException(
+                            status_code=502, detail="Key response too large"
+                        )
+        except httpx.HTTPError as e:
+            logger.warning(
+                f"HLS key request for stream {stream_id} failed: {type(e).__name__}"
+            )
+            raise HTTPException(status_code=502, detail="Key unavailable")
+
+        if client_id in self.clients:
+            self.clients[client_id].last_access = datetime.now(timezone.utc)
+
+        return Response(
+            content=bytes(body),
+            media_type="application/octet-stream",
+            headers={
+                "Cache-Control": "no-store",
+                "Access-Control-Allow-Origin": "*",
+                "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
+                "Access-Control-Allow-Headers": "*",
+                "Access-Control-Expose-Headers": "*",
+            },
+        )
+
     # ============================================================================
     # HEALTH CHECKS AND CLEANUP
     # ============================================================================
@@ -6005,13 +6359,17 @@ class StreamManager:
                 headers = {"User-Agent": stream_info.user_agent}
                 headers.update(stream_info.headers)
                 response = await self.http_client.get(
-                    current_url, headers=headers, timeout=10.0
+                    current_url,
+                    headers=headers,
+                    timeout=10.0,
+                    **fetch_options(stream_info),
                 )
             else:
                 response = await self.http_client.head(
                     current_url,
                     headers=build_source_headers(stream_info, current_url),
                     timeout=10.0,
+                    **fetch_options(stream_info),
                 )
 
             response.raise_for_status()
@@ -6312,6 +6670,16 @@ class StreamManager:
             if (
                 current_time - client_info.last_access
             ).total_seconds() <= self.client_timeout:
+                continue
+
+            # Opted in with VOD_PAUSE_GRACE_SECONDS: a VOD player still holding
+            # an unread chunk is paused, not gone (see _track_vod_pause).
+            started = self._vod_writes.get(client_info.active_connection_id)
+            if (
+                started
+                and (current_time - started).total_seconds()
+                < settings.VOD_PAUSE_GRACE_SECONDS
+            ):
                 continue
 
             # Client has exceeded the inactive threshold. Before evicting,

@@ -68,12 +68,13 @@ The following endpoints do **NOT** require authentication, as they are used by m
 
 - `GET /hls/{stream_id}/playlist.m3u8` - Get HLS playlist
 - `GET /hls/{stream_id}/segment` (and `.ts`, `.m4s`, `.mp4`) - Get HLS segment
+- `GET /hls/{stream_id}/key` - Get an HLS content key (`EXT-X-KEY` or `EXT-X-SESSION-KEY`)
 - `GET /dash/{stream_id}/manifest.mpd` - Get DASH manifest
 - `GET /dash/{stream_id}/segment/...` and `GET /dash/{stream_id}/file` - Get DASH segment
 - `GET /stream/{stream_id}` - Stream direct content
 - `GET /health/live` - Liveness probe for container healthchecks (returns only `{"status": "ok"}`)
 
-Playlists and manifests are served for streams created through the protected API. When the proxy rewrites them, it adds an HMAC signature to every upstream URL (`&sig=` on HLS and DASH file URLs, inside the path for DASH segment bases). The segment and file endpoints reject any URL without a valid signature, so they can't be used to fetch arbitrary URLs. Each signature is also bound to the stream that issued it and to its route type (HLS segment, HLS variant playlist, DASH file, DASH base), so a link from one stream's playlist is rejected under another stream's route and can never be fetched with that stream's upstream headers. Local files are only served from transcoder output directories (`HLS_TEMP_DIR/m3u_proxy_hls_*`).
+Playlists and manifests are served for streams created through the protected API. When the proxy rewrites them, it adds an HMAC signature to every upstream URL (`&sig=` on HLS and DASH file URLs, inside the path for DASH segment bases). The segment, key and file endpoints reject any URL without a valid signature, so they can't be used to fetch arbitrary URLs. Each signature is also bound to the stream that issued it and to its route type (HLS segment, HLS key, HLS variant playlist, DASH file, DASH base), so a link from one stream's playlist is rejected under another stream's route and can never be fetched with that stream's upstream headers. Local files are only served from transcoder output directories (`HLS_TEMP_DIR/m3u_proxy_hls_*`).
 
 The signing key is derived from `API_TOKEN` (PBKDF2), so every worker sharing a token accepts each other's URLs. Signed URLs are visible to anyone who can load a playlist, so use a long random token (for example `openssl rand -hex 24`) rather than a memorable password. Without a token, a random key is generated at startup, and rewritten URLs stop working after a restart (players pick up new ones on their next playlist refresh). Rewritten URLs issued before upgrading to stream-bound signatures also stop working, and players pick up new ones on their next playlist refresh in the same way.
 
