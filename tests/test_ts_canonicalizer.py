@@ -82,6 +82,21 @@ def pid(packet):
     return ((packet[1] & 31) << 8) | packet[2]
 
 
+@pytest.mark.parametrize("kind", [3, 4, 15, 129])
+def test_audio_probe_only_identifies_single_mpeg_audio(kind):
+    import ts_canonicalizer as ts
+
+    data = fixture(audio_type=kind)
+    assert ts.has_single_mpeg_audio(data) is (kind in (3, 4))
+    assert not ts.has_single_mpeg_audio(data[:375])
+    damaged = bytearray(data)
+    damaged[200] ^= 1
+    assert not ts.has_single_mpeg_audio(damaged)
+    if kind in (3, 4):
+        with pytest.raises(TSCanonicalizationError):
+            TSCanonicalizer().feed(data)
+
+
 def test_changed_pmt_elementary_and_program_ids_are_stable():
     c = TSCanonicalizer()
     first = c.feed(fixture())

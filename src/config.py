@@ -88,6 +88,7 @@ class Settings(BaseSettings):
     # Persistent output normalizer for direct live MPEG-TS only, off by default.
     # This trusted template is CPU-only; VAAPI/QSV templates are server-owned.
     LIVE_NORMALIZE_OUTPUT: bool = False
+    LIVE_NORMALIZE_MPEG_AUDIO: bool = False
     LIVE_NORMALIZE_PROFILE: str = (
         "-analyzeduration 1000000 -probesize 1000000 "
         "-reconnect 1 -reconnect_at_eof 1 -reconnect_streamed 1 "
