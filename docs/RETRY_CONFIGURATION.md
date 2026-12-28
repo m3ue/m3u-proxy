@@ -119,9 +119,40 @@ Retries are automatically applied for:
 
 Retries are NOT applied for:
 
-- **VOD Mid-Stream Failures**: After bytes have started flowing, VOD uses a reconnection strategy with Range headers instead of same-URL retry loops
+- **VOD Mid-Stream Failures**: Once playback starts, [VOD recovery](#vod-recovery) uses byte ranges.
 - **Client Disconnections**: Connection errors from the client side
 - **Streams with Active Data**: Retries only apply when connection fails before data is received
+
+## VOD recovery
+
+If a direct movie, episode or timeshift stream drops or stalls during playback,
+the proxy can reconnect up to five times within the same player response.
+It tracks the bytes delivered to that player, even when playback started with
+a plain GET. Each new seek starts with its own range and validators.
+
+For a fixed movie or episode, the proxy checks continuity in one of two ways.
+
+- **With a strong ETag**, the proxy requests the next unread byte with the
+  original tag in `If-Range`. Every resumed response must repeat that exact
+  strong tag. A missing, weak or changed tag stops recovery before the proxy
+  reads the body, even if the provider returns a correctly aligned 206.
+- **Without a usable initial ETag**, the proxy includes the last delivered
+  chunk (up to 32 KiB) in the recovery range. It compares those bytes in the
+  same response that supplies the continuation and discards the overlap.
+  This checks continuity at the join. A replacement file of the same size
+  with identical bytes in that window can still go undetected. Use an origin
+  that supplies reliable strong ETags when file identity matters.
+
+A conflicting complete file size also stops fixed-file recovery. For growing
+`/timeshift/` recordings the proxy allows the ETag and total size to change
+and assumes previously recorded bytes stay unchanged. It resumes at the next
+unread byte and keeps the original end when known.
+
+Every recovery requires HTTP 206 and a valid `Content-Range` starting at the
+requested offset, within the original response bounds. If present,
+`Content-Length` must match the returned interval. A failed check ends the
+player response and emits `STREAM_FAILED` with reason `invalid_vod_resume`.
+The player may see a short response and can issue a new seek.
 
 ## Best Practices
 

@@ -17,6 +17,7 @@ import time
 import uuid
 import xml.etree.ElementTree as ET
 from collections import deque
+from collections.abc import AsyncIterator
 from contextlib import aclosing
 from typing import Any, AsyncGenerator, Callable, Dict, List, Optional, Set
 from urllib.parse import urlparse, urljoin, quote
@@ -45,6 +46,10 @@ logger = logging.getLogger(__name__)
 
 class _DirectGenerationEnded(Exception):
     """Internal control flow: stale readers must run ordinary final cleanup."""
+
+
+class _InvalidVODResume(Exception):
+    """A new upstream response cannot continue the bytes already sent."""
 
 
 @dataclass
@@ -798,6 +803,120 @@ def build_source_headers(stream_info: StreamInfo, url: str) -> httpx.Headers:
     )
     headers.update(stream_info.headers)
     return headers
+
+
+def _vod_range(response: httpx.Response) -> tuple[int, int, Optional[int]]:
+    """Return the actual inclusive byte interval and complete size, if known."""
+    match = re.fullmatch(
+        r"bytes ([0-9]+)-([0-9]+)/([0-9]+|\*)",
+        response.headers.get("content-range", "").strip(),
+        re.IGNORECASE,
+    )
+    if response.status_code != 206 or match is None:
+        raise _InvalidVODResume("Expected HTTP 206 with a byte Content-Range")
+    try:
+        first, last = int(match[1]), int(match[2])
+        total = None if match[3] == "*" else int(match[3])
+        length = response.headers.get("content-length")
+        if length is not None and (
+            not length.isdigit() or int(length) != last - first + 1
+        ):
+            raise _InvalidVODResume("Content-Length does not match Content-Range")
+    except ValueError as exc:
+        raise _InvalidVODResume("Invalid byte count") from exc
+    if last < first or (total is not None and last >= total):
+        raise _InvalidVODResume("Invalid byte interval")
+    return first, last, total
+
+
+def _strong_vod_etag(response: httpx.Response) -> Optional[bytes]:
+    # Preserve opaque bytes, including obs-text. Only SP and HTAB are HTTP whitespace.
+    value = response.headers.get("etag", "").strip(" \t")
+    tag = value.encode(response.headers.encoding) if value else b""
+    return tag if re.fullmatch(rb'"[\x21\x23-\x7e\x80-\xff]*"', tag) else None
+
+
+@dataclass
+class _VODResume:
+    """Continuity state for one player response, never shared across seeks."""
+
+    start: int
+    end: Optional[int]
+    total: Optional[int]
+    etag: Optional[bytes]
+    growing: bool
+    overlap: bytes = b""
+
+    @classmethod
+    def from_response(
+        cls, response: httpx.Response, growing: bool
+    ) -> Optional["_VODResume"]:
+        # A suffix seek can start anywhere. A 200 ignoring a seek starts at zero.
+        if response.status_code == 206:
+            try:
+                start, end, total = _vod_range(response)
+            except _InvalidVODResume:
+                # Preserve initial playback (e.g. a multipart response), but
+                # never guess an absolute offset if it later disconnects.
+                return None
+        else:
+            start = 0
+            length = response.headers.get("content-length", "")
+            total = int(length) if length.isdigit() else None
+            end = total - 1 if total is not None else None
+        etag = None if growing else _strong_vod_etag(response)
+        return cls(start, end, total, etag, growing)
+
+    def record(self, chunk: bytes) -> None:
+        # Retain just the last HTTPX chunk (up to 32 KiB) without copying it.
+        if not self.growing and self.etag is None:
+            self.overlap = chunk
+
+    def set_headers(self, headers: httpx.Headers, next_byte: int) -> None:
+        # A separate probe could hit a different file than the continuation.
+        first = next_byte - len(self.overlap)
+        end = "" if self.end is None else str(self.end)
+        headers["Range"] = f"bytes={first}-{end}"
+        headers.pop("If-Range", None)
+        if self.etag is not None:
+            headers.update([(b"If-Range", self.etag)])
+
+    def validate(self, response: httpx.Response, next_byte: int) -> int:
+        """Reject incompatible headers before opening the resumed body."""
+        first, last, total = _vod_range(response)
+        if (
+            first != next_byte - len(self.overlap)
+            or last < next_byte
+            or (self.end is not None and last > self.end)
+        ):
+            raise _InvalidVODResume("Provider returned a different byte range")
+        if not self.growing and total is not None:
+            if self.total is not None and total != self.total:
+                raise _InvalidVODResume("Provider changed the file size")
+            self.total = total
+        if self.etag is not None and _strong_vod_etag(response) != self.etag:
+            raise _InvalidVODResume("Missing or changed strong ETag")
+        return last - first + 1
+
+
+async def _checked_vod_body(
+    chunks: AsyncIterator[bytes], overlap: bytes, remaining: int
+) -> AsyncIterator[bytes]:
+    """Consume the exact replayed prefix before yielding or counting new bytes."""
+    async for chunk in chunks:
+        remaining -= len(chunk)
+        if remaining < 0:
+            raise _InvalidVODResume("Body exceeds Content-Range")
+        if overlap:
+            n = min(len(chunk), len(overlap))
+            if chunk[:n] != overlap[:n]:
+                raise _InvalidVODResume("VOD overlap does not match delivered bytes")
+            overlap = overlap[n:]
+            chunk = chunk[n:]
+        if chunk:
+            yield chunk
+    if remaining:
+        raise _InvalidVODResume("Body shorter than Content-Range")
 
 
 class StreamManager:
@@ -2688,13 +2807,6 @@ class StreamManager:
         provider_content_range = None
         provider_content_length = None
 
-        # Parse Range start byte (needed for VOD upstream reconnection)
-        range_start = 0
-        if range_header:
-            m = re.match(r"bytes=(\d+)-(\d*)", range_header.strip())
-            if m:
-                range_start = int(m.group(1))
-
         async def generate():
             """Generator that directly proxies bytes from provider to client with failover support"""
             nonlocal generation
@@ -2704,7 +2816,7 @@ class StreamManager:
                 provider_content_length
 
             bytes_served = 0
-            resume_from_byte = None
+            vod = None
             chunk_count = 0
             response = None
             stream_context = None
@@ -2858,11 +2970,23 @@ class StreamManager:
                         # Prepare headers
                         headers = build_source_headers(stream_info, active_url)
 
-                        # IMPORTANT: Do NOT send Range headers for live continuous streams
-                        # Live IPTV streams (.ts) are infinite and don't support range requests
-                        # Range requests can cause providers to immediately close the connection
-                        # In strict mode, we are even more aggressive about stripping Range headers
-                        if range_header:
+                        resume_from_byte = None
+                        if stream_info.is_vod and bytes_served:
+                            # Recovery also needs a Range when the player started
+                            # with an ordinary GET. Keep the original response end
+                            # so a growing catch-up file cannot extend its body.
+                            if vod is None:
+                                raise _InvalidVODResume("Unknown initial byte range")
+                            resume_from_byte = vod.start + bytes_served
+                            if vod.end is not None and resume_from_byte > vod.end:
+                                natural_vod_completion = True
+                                break
+                            vod.set_headers(headers, resume_from_byte)
+                            logger.info(
+                                f"Resuming VOD at byte {resume_from_byte} "
+                                f"with {len(vod.overlap)} bytes of overlap"
+                            )
+                        elif range_header:
                             if stream_info.is_live_continuous:
                                 # Never send Range for live streams
                                 if strict_mode_enabled:
@@ -2875,16 +2999,10 @@ class StreamManager:
                                     )
                             elif not strict_mode_enabled:
                                 # VOD stream, not in strict mode - honor range request
-                                if resume_from_byte is not None:
-                                    headers["Range"] = f"bytes={resume_from_byte}-"
-                                    logger.info(
-                                        f"Resuming VOD upstream from byte {resume_from_byte}"
-                                    )
-                                else:
-                                    headers["Range"] = range_header
-                                    logger.info(
-                                        f"Including Range header for VOD stream: {range_header}"
-                                    )
+                                headers["Range"] = range_header
+                                logger.info(
+                                    f"Including Range header for VOD stream: {range_header}"
+                                )
 
                         # Select appropriate HTTP client
                         client_to_use = (
@@ -2911,6 +3029,11 @@ class StreamManager:
                             stream_context = await stream_context
                         # Enter the context to get the response object
                         response = await stream_context.__aenter__()
+
+                        if resume_from_byte is not None:
+                            # Validate before reading anything from this response.
+                            # A 200 or a wrong offset would replay or skip content.
+                            resume_length = vod.validate(response, resume_from_byte)
 
                         # 416 means the requested range starts at/after EOF - players
                         # probing the end of a VOD/catchup file (e.g. mpv/ffmpeg) do this
@@ -2946,6 +3069,13 @@ class StreamManager:
                         provider_content_range = response.headers.get("content-range")
                         provider_content_length = response.headers.get("content-length")
 
+                        if stream_info.is_vod and resume_from_byte is None:
+                            vod = _VODResume.from_response(
+                                response,
+                                growing="/timeshift/"
+                                in stream_info.original_url.lower(),
+                            )
+
                         logger.info(
                             f"Provider connected: {response.status_code}, Content-Type: {response.headers.get('content-type')}"
                         )
@@ -2968,9 +3098,12 @@ class StreamManager:
                         # IMPORTANT: Async iterators can only be consumed once! We must use the same
                         # iterator for both pre-buffering and main streaming. The pre-buffer phase yields
                         # chunks directly (no storage), then breaks to let the main loop continue seamlessly.
-                        stream_iterator = ShieldedUpstreamReader(
-                            response.aiter_bytes(chunk_size=32768)
-                        )
+                        chunks = response.aiter_bytes(chunk_size=32768)
+                        if resume_from_byte is not None:
+                            chunks = _checked_vod_body(
+                                chunks, vod.overlap, resume_length
+                            )
+                        stream_iterator = ShieldedUpstreamReader(chunks)
 
                         # Initialize last_chunk_time for circuit breaker tracking
                         last_chunk_time = asyncio.get_event_loop().time()
@@ -3243,11 +3376,8 @@ class StreamManager:
                                                 and vod_reconnects < max_vod_reconnects
                                             ):
                                                 vod_reconnects += 1
-                                                resume_from_byte = (
-                                                    range_start + bytes_served
-                                                )
                                                 logger.warning(
-                                                    f"VOD chunk timeout ({chunk_timeout}s); reconnecting from byte {resume_from_byte} "
+                                                    f"Reconnecting after VOD chunk timeout ({chunk_timeout}s) at {bytes_served} bytes "
                                                     f"(attempt {vod_reconnects}/{max_vod_reconnects})"
                                                 )
                                                 if stream_context is not None:
@@ -3362,6 +3492,8 @@ class StreamManager:
                             # Broadcast before yielding (see _promoted_primary_generate).
                             self._broadcast_chunk_to_subscribers(stream_id, chunk)
                             yield chunk
+                            if vod is not None:
+                                vod.record(chunk)
                             if overlap_trimmer is not None:
                                 overlap_trimmer.record(chunk)
                             bytes_served += len(chunk)
@@ -3624,6 +3756,11 @@ class StreamManager:
                         ):
                             break
 
+                        # A VOD timeout closed upstream in order to resume. It
+                        # must reconnect before the normal EOF classification.
+                        if response is None and vod_reconnects:
+                            continue
+
                         # Check circuit breaker after loop exits (if strict mode enabled)
                         if stream_info.single_recovery_per_exit:
                             if broke_for_failover or response is None:
@@ -3873,6 +4010,23 @@ class StreamManager:
                             break  # Exit the failover loop
                         # else: failover event was set, continue to next iteration
 
+                    except _InvalidVODResume as e:
+                        logger.warning(
+                            f"Stopping VOD recovery for client {client_id}: {e} "
+                            f"({bytes_served} bytes served)"
+                        )
+                        await self._emit_event(
+                            "STREAM_FAILED",
+                            stream_id,
+                            {
+                                "client_id": client_id,
+                                "error_type": "InvalidVODResume",
+                                "reason": "invalid_vod_resume",
+                                "bytes_served": bytes_served,
+                            },
+                        )
+                        break
+
                     except asyncio.CancelledError:
                         # Client disconnected - on ASGI spec < 2.4 servers (uvicorn
                         # reports 2.3) Starlette cancels the response task, which
@@ -4065,9 +4219,8 @@ class StreamManager:
                                 and vod_reconnects < max_vod_reconnects
                             ):
                                 vod_reconnects += 1
-                                resume_from_byte = range_start + bytes_served
                                 logger.warning(
-                                    f"VOD upstream ReadError mid-stream; reconnecting from byte {resume_from_byte} "
+                                    f"Reconnecting after VOD upstream ReadError at {bytes_served} bytes "
                                     f"(attempt {vod_reconnects}/{max_vod_reconnects})"
                                 )
 
@@ -4080,7 +4233,7 @@ class StreamManager:
                                 stream_context = None
                                 response = None
 
-                                continue  # Reconnect outer loop with Range bytes=resume_from_byte-
+                                continue
                             elif stream_info.is_live_continuous:
                                 # Upstream dropped the connection mid-stream (TCP RST or abrupt close).
                                 # Some providers periodically reset connections (e.g. every 10-15s).
@@ -4251,9 +4404,8 @@ class StreamManager:
                                 and vod_reconnects < max_vod_reconnects
                             ):
                                 vod_reconnects += 1
-                                resume_from_byte = range_start + bytes_served
                                 logger.warning(
-                                    f"VOD upstream error {type(e).__name__} mid-stream; reconnecting from byte {resume_from_byte} "
+                                    f"Reconnecting after VOD upstream {type(e).__name__} at {bytes_served} bytes "
                                     f"(attempt {vod_reconnects}/{max_vod_reconnects})"
                                 )
                                 if stream_context is not None:
