@@ -2741,21 +2741,32 @@ class StreamManager:
             # stops iterating after client disconnect, so post-loop code
             # after the while is unreachable).  The call is idempotent.
             try:
+
                 class PrimarySwitched(Exception):
                     pass
 
                 async def timed_live_chunk():
                     try:
-                        return await asyncio.wait_for(next_live_chunk(), timeout=chunk_timeout)
+                        return await asyncio.wait_for(
+                            next_live_chunk(), timeout=chunk_timeout
+                        )
                     except asyncio.TimeoutError:
                         # A committed switch owns the boundary even when the old
                         # read is being retired exactly at the chunk deadline.
-                        if stream_info.stall_switch_pending and stream_info.failover_event.is_set():
-                            if (generation != stream_info.direct_generation or cancel_event.is_set()
-                                    or self.streams.get(stream_id) is not stream_info
-                                    or request_client is None or self.clients.get(client_id) is not request_client
-                                    or request_client.active_connection_id != connection_id
-                                    or self._direct_broadcast_primary.get(stream_id) != connection_id):
+                        if (
+                            stream_info.stall_switch_pending
+                            and stream_info.failover_event.is_set()
+                        ):
+                            if (
+                                generation != stream_info.direct_generation
+                                or cancel_event.is_set()
+                                or self.streams.get(stream_id) is not stream_info
+                                or request_client is None
+                                or self.clients.get(client_id) is not request_client
+                                or request_client.active_connection_id != connection_id
+                                or self._direct_broadcast_primary.get(stream_id)
+                                != connection_id
+                            ):
                                 raise _DirectGenerationEnded
                             raise PrimarySwitched
                         raise
@@ -2763,30 +2774,54 @@ class StreamManager:
                 async def next_live_chunk():
                     assert stream_iterator is not None
                     # A manual switch can commit while the consumer holds a yielded chunk.
-                    if stream_info.failover_event.is_set() and stream_info.stall_switch_pending:
+                    if (
+                        stream_info.failover_event.is_set()
+                        and stream_info.stall_switch_pending
+                    ):
                         raise PrimarySwitched
-                    if (chunk_count > connection_start_chunks and not failover_count
-                            and not retry_count and chunk_timeout > _PRIMARY_STALL_DELAY + _PRIMARY_LOOKUP_BUDGET):
+                    if (
+                        chunk_count > connection_start_chunks
+                        and not failover_count
+                        and not retry_count
+                        and chunk_timeout
+                        > _PRIMARY_STALL_DELAY + _PRIMARY_LOOKUP_BUDGET
+                    ):
                         parent = self._probe_parent(stream_info)
                         if parent is not None:
+
                             def owns_read():
-                                return (not cancel_event.is_set() and self.streams.get(stream_id) is stream_info
-                                        and self.streams.get(stream_info.normalization_parent_id) is parent
-                                        and parent.normalization_input_id == stream_id
-                                        and request_client is not None
-                                        and self.clients.get(client_id) is request_client
-                                        and request_client.active_connection_id == connection_id
-                                        and self._direct_broadcast_primary.get(stream_id) == connection_id
-                                        and generation == stream_info.direct_generation)
+                                return (
+                                    not cancel_event.is_set()
+                                    and self.streams.get(stream_id) is stream_info
+                                    and self.streams.get(
+                                        stream_info.normalization_parent_id
+                                    )
+                                    is parent
+                                    and parent.normalization_input_id == stream_id
+                                    and request_client is not None
+                                    and self.clients.get(client_id) is request_client
+                                    and request_client.active_connection_id
+                                    == connection_id
+                                    and self._direct_broadcast_primary.get(stream_id)
+                                    == connection_id
+                                    and generation == stream_info.direct_generation
+                                )
 
                             read = stream_iterator.pending_read()
-                            switched = await self._probe_live_primary(stream_info, read, cancel_event, owns_read)
+                            switched = await self._probe_live_primary(
+                                stream_info, read, cancel_event, owns_read
+                            )
                             if not switched and not read.done():
                                 # A manual switch can still arrive after the probe budget.
-                                signal = asyncio.create_task(stream_info.failover_event.wait())
+                                signal = asyncio.create_task(
+                                    stream_info.failover_event.wait()
+                                )
                                 stopped = asyncio.create_task(cancel_event.wait())
                                 try:
-                                    await asyncio.wait({read, signal, stopped}, return_when=asyncio.FIRST_COMPLETED)
+                                    await asyncio.wait(
+                                        {read, signal, stopped},
+                                        return_when=asyncio.FIRST_COMPLETED,
+                                    )
                                 finally:
                                     signal.cancel()
                                     stopped.cancel()
@@ -6473,15 +6508,22 @@ class StreamManager:
             return None
         if not (
             (settings.STRICT_LIVE_TS or info.strict_live_ts)
-            and info.is_live_continuous and not info.is_vod and not info.is_transcoded
-            and info.single_recovery_per_exit and not info.end_session_on_reconnect
-            and info.failover_resolver_url and info.current_failover_index == -1
+            and info.is_live_continuous
+            and not info.is_vod
+            and not info.is_transcoded
+            and info.single_recovery_per_exit
+            and not info.end_session_on_reconnect
+            and info.failover_resolver_url
+            and info.current_failover_index == -1
             and not info.failover_attempts
         ):
             return None
         parent = self.streams.get(info.normalization_parent_id)
-        if (parent and parent.normalization_input_id == info.stream_id
-                and parent.metadata.get("normalization_encoder") == "vaapi"):
+        if (
+            parent
+            and parent.normalization_input_id == info.stream_id
+            and parent.metadata.get("normalization_encoder") == "vaapi"
+        ):
             return parent
         return None
 
@@ -6492,13 +6534,24 @@ class StreamManager:
         trial.last_error_status_code = None
 
         async def resolve():
-            if not owns_read() or info.current_url != trial.current_url or info.failover_attempts:
+            if (
+                not owns_read()
+                or info.current_url != trial.current_url
+                or info.failover_attempts
+            ):
                 return None
-            return await self._resolve_next_failover_url(info.stream_id, "primary_stall", trial=trial)
+            return await self._resolve_next_failover_url(
+                info.stream_id, "primary_stall", trial=trial
+            )
 
         url = await probe_primary(
-            read, stop, info.direct_recovery_lock, info.failover_event, resolve,
-            _PRIMARY_STALL_DELAY, _PRIMARY_LOOKUP_BUDGET,
+            read,
+            stop,
+            info.direct_recovery_lock,
+            info.failover_event,
+            resolve,
+            _PRIMARY_STALL_DELAY,
+            _PRIMARY_LOOKUP_BUDGET,
         )
         if not owns_read():
             raise _DirectGenerationEnded
@@ -6511,32 +6564,49 @@ class StreamManager:
         if self._probe_parent(info) is None:
             return False
         # No suspension between validating and publishing the prepared result.
-        return await self._update_failover_url(info.stream_id, "primary_stall", prepared=(trial, url))
+        return await self._update_failover_url(
+            info.stream_id, "primary_stall", prepared=(trial, url)
+        )
 
     async def _try_update_failover_url(
         self, stream_id: str, reason: str = "manual"
     ) -> bool:
         info = self.streams.get(stream_id)
         # Coalesce requests until the reader acknowledges the prepared switch.
-        if info is not None and info.failover_event.is_set() and info.stall_switch_pending:
+        if (
+            info is not None
+            and info.failover_event.is_set()
+            and info.stall_switch_pending
+        ):
             return True
         parent = self._probe_parent(info)
         if info is not None and parent is not None:
             generation = info.direct_generation
             async with info.direct_recovery_lock:
-                if (self.streams.get(stream_id) is not info or info.direct_generation != generation
-                        or self.streams.get(info.normalization_parent_id) is not parent
-                        or parent.normalization_input_id != stream_id):
+                if (
+                    self.streams.get(stream_id) is not info
+                    or info.direct_generation != generation
+                    or self.streams.get(info.normalization_parent_id) is not parent
+                    or parent.normalization_input_id != stream_id
+                ):
                     return False
                 if info.failover_attempts:
                     return True
                 trial = copy(info)
-                url = await self._resolve_next_failover_url(stream_id, reason, trial=trial)
-                if (not url or self.streams.get(stream_id) is not info
-                        or generation != info.direct_generation or info.current_url != trial.current_url
-                        or self._probe_parent(info) is not parent):
+                url = await self._resolve_next_failover_url(
+                    stream_id, reason, trial=trial
+                )
+                if (
+                    not url
+                    or self.streams.get(stream_id) is not info
+                    or generation != info.direct_generation
+                    or info.current_url != trial.current_url
+                    or self._probe_parent(info) is not parent
+                ):
                     return False
-                return await self._update_failover_url(stream_id, reason, prepared=(trial, url))
+                return await self._update_failover_url(
+                    stream_id, reason, prepared=(trial, url)
+                )
         if info is not None and info.end_session_on_reconnect:
             generation = info.direct_generation
             revision = info.direct_recovery_revision

@@ -5,6 +5,7 @@ import asyncio
 
 async def probe_primary(read, stop, lock, signal, resolve, delay, budget):
     """Borrow the pending read. Only the caller may commit a selection."""
+
     def ended():
         return read.done() or stop.is_set() or signal.is_set()
 
@@ -36,12 +37,16 @@ async def probe_primary(read, stop, lock, signal, resolve, delay, budget):
             return None
         if lock.locked():
             # A manual selector is already resolving this source.
-            await asyncio.wait(watch, timeout=budget, return_when=asyncio.FIRST_COMPLETED)
+            await asyncio.wait(
+                watch, timeout=budget, return_when=asyncio.FIRST_COMPLETED
+            )
             return None
         deadline = loop.time() + budget
         task = asyncio.create_task(lookup())
         try:
-            await asyncio.wait(watch | {task}, timeout=budget, return_when=asyncio.FIRST_COMPLETED)
+            await asyncio.wait(
+                watch | {task}, timeout=budget, return_when=asyncio.FIRST_COMPLETED
+            )
             if ended() or not task.done() or loop.time() >= deadline:
                 return None
             return task.result()
