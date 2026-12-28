@@ -25,7 +25,9 @@ from dataclasses import dataclass, field
 from fastapi import HTTPException
 from fastapi.responses import Response, StreamingResponse
 
+from copy import copy
 from config import settings
+from live_stall import probe_primary
 from redis_config import shares_listener_with_workers
 from ts_overlap import OverlapTrimmer, TRIM_MATCHED, TRIM_NO_MATCH
 from ts_canonicalizer import TSCanonicalizer, TSCanonicalizationError
@@ -40,6 +42,10 @@ from url_signing import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Allow bursty live inputs to recover before asking for a backup.
+_PRIMARY_STALL_DELAY = 5.5
+_PRIMARY_LOOKUP_BUDGET = 1.0
 
 
 class _DirectGenerationEnded(Exception):
@@ -189,6 +195,8 @@ class StreamInfo:
     direct_generation: int = 0
     direct_recovery_revision: int = 0
     direct_recovery_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
+    stall_switch_pending: bool = False
+    stall_notification: Optional[asyncio.Task] = field(default=None, repr=False)
     # Last HTTP error status code from upstream - passed to failover resolver
     last_error_status_code: Optional[int] = None
 
@@ -732,11 +740,14 @@ class ShieldedUpstreamReader:
         if not future.cancelled():
             future.exception()
 
-    async def __anext__(self) -> bytes:
+    def pending_read(self):
         if self._pending is None:
             self._pending = asyncio.ensure_future(self._read())
             self._pending.add_done_callback(self._consume_result)
-        pending = self._pending
+        return self._pending
+
+    async def __anext__(self) -> bytes:
+        pending = self.pending_read()
         try:
             return await asyncio.shield(pending)
         finally:
@@ -2730,6 +2741,67 @@ class StreamManager:
             # stops iterating after client disconnect, so post-loop code
             # after the while is unreachable).  The call is idempotent.
             try:
+                class PrimarySwitched(Exception):
+                    pass
+
+                async def timed_live_chunk():
+                    try:
+                        return await asyncio.wait_for(next_live_chunk(), timeout=chunk_timeout)
+                    except asyncio.TimeoutError:
+                        # A committed switch owns the boundary even when the old
+                        # read is being retired exactly at the chunk deadline.
+                        if stream_info.stall_switch_pending and stream_info.failover_event.is_set():
+                            if (generation != stream_info.direct_generation or cancel_event.is_set()
+                                    or self.streams.get(stream_id) is not stream_info
+                                    or request_client is None or self.clients.get(client_id) is not request_client
+                                    or request_client.active_connection_id != connection_id
+                                    or self._direct_broadcast_primary.get(stream_id) != connection_id):
+                                raise _DirectGenerationEnded
+                            raise PrimarySwitched
+                        raise
+
+                async def next_live_chunk():
+                    assert stream_iterator is not None
+                    # A manual switch can commit while the consumer holds a yielded chunk.
+                    if stream_info.failover_event.is_set() and stream_info.stall_switch_pending:
+                        raise PrimarySwitched
+                    if (chunk_count > connection_start_chunks and not failover_count
+                            and not retry_count and chunk_timeout > _PRIMARY_STALL_DELAY + _PRIMARY_LOOKUP_BUDGET):
+                        parent = self._probe_parent(stream_info)
+                        if parent is not None:
+                            def owns_read():
+                                return (not cancel_event.is_set() and self.streams.get(stream_id) is stream_info
+                                        and self.streams.get(stream_info.normalization_parent_id) is parent
+                                        and parent.normalization_input_id == stream_id
+                                        and request_client is not None
+                                        and self.clients.get(client_id) is request_client
+                                        and request_client.active_connection_id == connection_id
+                                        and self._direct_broadcast_primary.get(stream_id) == connection_id
+                                        and generation == stream_info.direct_generation)
+
+                            read = stream_iterator.pending_read()
+                            switched = await self._probe_live_primary(stream_info, read, cancel_event, owns_read)
+                            if not switched and not read.done():
+                                # A manual switch can still arrive after the probe budget.
+                                signal = asyncio.create_task(stream_info.failover_event.wait())
+                                stopped = asyncio.create_task(cancel_event.wait())
+                                try:
+                                    await asyncio.wait({read, signal, stopped}, return_when=asyncio.FIRST_COMPLETED)
+                                finally:
+                                    signal.cancel()
+                                    stopped.cancel()
+                                if not owns_read():
+                                    raise _DirectGenerationEnded
+                                switched = stream_info.failover_event.is_set()
+                            if switched:
+                                # Retire the old read only after committing its replacement.
+                                read.cancel()
+                                await asyncio.sleep(0)
+                                if not owns_read():
+                                    raise _DirectGenerationEnded
+                                raise PrimarySwitched
+                    return await stream_iterator.__anext__()
+
                 # Main streaming loop with automatic reconnection on failover
                 attempted_generation = False
                 while failover_count <= max_failovers:
@@ -2908,6 +2980,7 @@ class StreamManager:
                         # Clear any previous error status code on successful connection
                         stream_info.last_error_status_code = None
 
+                        connection_start_chunks = chunk_count
                         # Create a single iterator for the response stream
                         # IMPORTANT: Async iterators can only be consumed once! We must use the same
                         # iterator for both pre-buffering and main streaming. The pre-buffer phase yields
@@ -2958,10 +3031,7 @@ class StreamManager:
                             while True:
                                 try:
                                     if chunk_timeout and chunk_timeout > 0:
-                                        chunk = await asyncio.wait_for(
-                                            stream_iterator.__anext__(),
-                                            timeout=chunk_timeout,
-                                        )
+                                        chunk = await timed_live_chunk()
                                     else:
                                         chunk = await stream_iterator.__anext__()
 
@@ -3055,10 +3125,7 @@ class StreamManager:
                                     )
                                 if chunk_timeout and chunk_timeout > 0:
                                     try:
-                                        chunk = await asyncio.wait_for(
-                                            stream_iterator.__anext__(),
-                                            timeout=chunk_timeout,
-                                        )
+                                        chunk = await timed_live_chunk()
                                     except asyncio.TimeoutError:
                                         # No data received within chunk timeout
                                         if generation != stream_info.direct_generation:
@@ -3877,6 +3944,10 @@ class StreamManager:
                         await self.cleanup_client(client_id, connection_id)
                         return  # Exit the generator cleanly
 
+                    except PrimarySwitched:
+                        chunk_count_at_last_reconnect = chunk_count
+                        failover_count += 1
+                        continue
                     except _DirectGenerationEnded:
                         break
 
@@ -6254,7 +6325,7 @@ class StreamManager:
             return False
 
     async def _resolve_next_failover_url(
-        self, stream_id: str, reason: str = "unknown"
+        self, stream_id: str, reason: str = "unknown", *, trial=None
     ) -> Optional[str]:
         """Resolve the next failover URL using either resolver callback or static list
 
@@ -6270,7 +6341,7 @@ class StreamManager:
         if stream_id not in self.streams:
             return None
 
-        stream_info = self.streams[stream_id]
+        stream_info = self.streams[stream_id] if trial is None else trial
 
         # Try resolver-based failover first (preferred method)
         if stream_info.failover_resolver_url:
@@ -6397,10 +6468,75 @@ class StreamManager:
             else:
                 stream_info.metadata[key] = value
 
+    def _probe_parent(self, info):
+        if not settings.LIVE_PRIMARY_STALL_PROBE or info is None:
+            return None
+        if not (
+            (settings.STRICT_LIVE_TS or info.strict_live_ts)
+            and info.is_live_continuous and not info.is_vod and not info.is_transcoded
+            and info.single_recovery_per_exit and not info.end_session_on_reconnect
+            and info.failover_resolver_url and info.current_failover_index == -1
+            and not info.failover_attempts
+        ):
+            return None
+        parent = self.streams.get(info.normalization_parent_id)
+        if (parent and parent.normalization_input_id == info.stream_id
+                and parent.metadata.get("normalization_encoder") == "vaapi"):
+            return parent
+        return None
+
+    async def _probe_live_primary(self, info, read, stop, owns_read):
+        # The callback advances the index and stages metadata. Neither change
+        # should reach a recovering reader or a different generation.
+        trial = copy(info)
+        trial.last_error_status_code = None
+
+        async def resolve():
+            if not owns_read() or info.current_url != trial.current_url or info.failover_attempts:
+                return None
+            return await self._resolve_next_failover_url(info.stream_id, "primary_stall", trial=trial)
+
+        url = await probe_primary(
+            read, stop, info.direct_recovery_lock, info.failover_event, resolve,
+            _PRIMARY_STALL_DELAY, _PRIMARY_LOOKUP_BUDGET,
+        )
+        if not owns_read():
+            raise _DirectGenerationEnded
+        if info.failover_event.is_set() and info.failover_attempts:
+            return True
+        if info.current_url != trial.current_url:
+            raise _DirectGenerationEnded
+        if not url or url == info.current_url:
+            return False
+        if self._probe_parent(info) is None:
+            return False
+        # No suspension between validating and publishing the prepared result.
+        return await self._update_failover_url(info.stream_id, "primary_stall", prepared=(trial, url))
+
     async def _try_update_failover_url(
         self, stream_id: str, reason: str = "manual"
     ) -> bool:
         info = self.streams.get(stream_id)
+        # Coalesce requests until the reader acknowledges the prepared switch.
+        if info is not None and info.failover_event.is_set() and info.stall_switch_pending:
+            return True
+        parent = self._probe_parent(info)
+        if info is not None and parent is not None:
+            generation = info.direct_generation
+            async with info.direct_recovery_lock:
+                if (self.streams.get(stream_id) is not info or info.direct_generation != generation
+                        or self.streams.get(info.normalization_parent_id) is not parent
+                        or parent.normalization_input_id != stream_id):
+                    return False
+                if info.failover_attempts:
+                    return True
+                trial = copy(info)
+                url = await self._resolve_next_failover_url(stream_id, reason, trial=trial)
+                if (not url or self.streams.get(stream_id) is not info
+                        or generation != info.direct_generation or info.current_url != trial.current_url
+                        or self._probe_parent(info) is not parent):
+                    return False
+                return await self._update_failover_url(stream_id, reason, prepared=(trial, url))
         if info is not None and info.end_session_on_reconnect:
             generation = info.direct_generation
             revision = info.direct_recovery_revision
@@ -6423,6 +6559,7 @@ class StreamManager:
         reason: str = "manual",
         *,
         expected_generation: Optional[int] = None,
+        prepared=None,
     ) -> bool:
         """Update to next failover URL and signal all clients to reconnect
 
@@ -6448,7 +6585,12 @@ class StreamManager:
 
         # Resolve the next failover URL using the preferred method
         old_url = stream_info.current_url
-        next_url = await self._resolve_next_failover_url(stream_id, reason=reason)
+        if prepared is None:
+            next_url = await self._resolve_next_failover_url(stream_id, reason=reason)
+        else:
+            trial, next_url = prepared
+            stream_info.current_failover_index = trial.current_failover_index
+            stream_info.pending_failover_metadata = trial.pending_failover_metadata
 
         if expected_generation is not None and (
             self.streams.get(stream_id) is not stream_info
@@ -6475,6 +6617,7 @@ class StreamManager:
         # Signal all active clients to reconnect with new URL
         # Clear and set the event to notify waiting coroutines
         stream_info.failover_event.clear()
+        stream_info.stall_switch_pending = prepared is not None
         stream_info.failover_event.set()
 
         # For transcoded streams, stop and restart the transcoding process.
@@ -6500,7 +6643,7 @@ class StreamManager:
                     )
 
         # Emit failover event
-        await self._emit_event(
+        notification = self._emit_event(
             "FAILOVER_TRIGGERED",
             stream_id,
             {
@@ -6512,6 +6655,16 @@ class StreamManager:
                 "client_count": len(stream_info.connected_clients),
             },
         )
+
+        if prepared is not None and reason == "primary_stall":
+            # Slow listeners must not consume the remaining chunk budget.
+            task = asyncio.create_task(notification)
+            stream_info.stall_notification = task
+            expiry = asyncio.get_running_loop().call_later(1.0, task.cancel)
+            task.add_done_callback(lambda _: expiry.cancel())
+            task.add_done_callback(ShieldedUpstreamReader._consume_result)
+        else:
+            await notification
 
         # Generators clear failover_event themselves on detection (direct: line ~1850,
         # transcoded: queue-None handler). No sleep needed here — removing the timer
