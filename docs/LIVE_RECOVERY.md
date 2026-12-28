@@ -169,6 +169,20 @@ no claim of warning-free packet truncation or installed-client acceptance is mad
 For rollback, set `normalize_live_output=false`, consume that returned endpoint,
 and delete the owned normalized stream; global changes require restart/recreation.
 
+### Skip MP4 backups on a live TS input
+
+Set `LIVE_SKIP_MP4_BACKUPS=true` only when backups should supply MPEG-TS.
+The default is `false`. On the private continuous strict TS input of a CPU or
+VAAPI normalizer, a selected backup may return HTTP 200 with an MP4 off-air
+clip. Before forwarding its first chunk, the proxy checks for a complete
+ISO BMFF `ftyp` box within the first 4096 bytes, optionally after `free`,
+`wide` or `skip` boxes. MIME alone never triggers a switch.
+
+A match bypasses that response and uses the existing failover budget and
+resolver (`live_mp4_backup`) or static list. The response ends if no further
+source is available. This is not a permanent blacklist or a general media
+validator. Primary, VOD, HLS and unnormalized streams are not checked.
+
 ## Session-end recovery (independent options)
 
 These independent options are **disabled by default**. They apply to direct live

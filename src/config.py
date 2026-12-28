@@ -158,6 +158,7 @@ class Settings(BaseSettings):
     # Strict Live TS Mode Configuration
     # Enable strict mode for live MPEG-TS streams to improve playback stability
     STRICT_LIVE_TS: bool = False
+    LIVE_SKIP_MP4_BACKUPS: bool = False
     # Pre-buffer size in bytes (256KB-512KB recommended for 0.5-1s of data)
     STRICT_LIVE_TS_PREBUFFER_SIZE: int = 262144  # 256 KB default
     # Circuit breaker timeout - if no data received for this many seconds, mark upstream as bad
