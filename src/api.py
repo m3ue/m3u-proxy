@@ -7,9 +7,10 @@ import asyncio
 import json
 import logging
 import hashlib
+import re
 import subprocess
 import uuid
-from urllib.parse import unquote, urlparse, urljoin
+from urllib.parse import quote, unquote, urlparse, urljoin
 from typing import Optional, List, Dict, Literal
 from pydantic import BaseModel, field_validator
 from datetime import datetime, timezone
@@ -25,6 +26,12 @@ from config import settings, VERSION
 from transcoding import get_profile_manager
 from redis_config import get_redis_config, should_use_pooling
 from hwaccel import hw_accel
+from network_guard import fetch_options, link_origins
+from profile_guard import (
+    UnsafeProfileError,
+    check_ffmpeg_arguments,
+    resolver_arguments,
+)
 from broadcast_manager import BroadcastManager, BroadcastConfig
 from url_signing import (
     ROLE_DASH_FILE,
@@ -310,6 +317,9 @@ class StreamCreateRequest(BaseModel):
     user_agent: Optional[str] = None
     metadata: Optional[dict] = None
     headers: Optional[Dict[str, str]] = None
+    # Origins reachable on private addresses, all others being refused (None = no
+    # restriction). FFmpeg, yt-dlp and Streamlink fetch for themselves and are not held to it.
+    private_origins: Optional[List[str]] = None
     # Enable Strict Live TS Mode for this stream
     strict_live_ts: Optional[bool] = None
     # Enable Sticky Session Handler for this stream
@@ -373,6 +383,8 @@ class TranscodeCreateRequest(BaseModel):
     failover_resolver_url: Optional[str] = None
     user_agent: Optional[str] = None
     metadata: Optional[dict] = None
+    # As on StreamCreateRequest
+    private_origins: Optional[List[str]] = None
     # Enable Strict Live TS Mode for this stream
     strict_live_ts: Optional[bool] = None
     # Enable Sticky Session Handler for this stream
@@ -386,6 +398,9 @@ class TranscodeCreateRequest(BaseModel):
     silence_monitoring_grace_period: Optional[float] = None
     profile: Optional[str] = None  # Profile name or custom template
     profile_variables: Optional[Dict[str, str]] = None
+    # The profile's author isn't trusted with the proxy's host: hold its FFmpeg arguments to
+    # the stream, and refuse any that read or write a file
+    restrict_profile: bool = False
     output_format: Optional[str] = None  # mp4, mkv, ts, etc.
     # Stream resolver backend - when set, bypasses FFmpeg and uses the specified tool
     resolver: Optional[Literal["streamlink", "ytdlp"]] = None
@@ -809,6 +824,9 @@ async def resolve_stream_id(
     sig: Optional[str] = Query(
         None, description="Signature the proxy adds to rewritten variant playlist URLs"
     ),
+    guard: Optional[str] = Query(
+        None, description="Restriction the proxy adds with the signature"
+    ),
     x_api_token: Optional[str] = Header(None, alias="X-API-Token"),
     api_token: Optional[str] = Query(None),
 ) -> str:
@@ -826,7 +844,7 @@ async def resolve_stream_id(
     """
     if url:
         signed = verify_url(
-            url, sig, stream_id=stream_id, role=hls_playlist_role(parent)
+            url, sig, stream_id=stream_id, role=hls_playlist_role(parent), guard=guard
         )
         if not signed:
             await verify_token(x_api_token, api_token)
@@ -838,7 +856,9 @@ async def resolve_stream_id(
             # If parent is provided, this is a variant stream
             parent_id = parent if parent else None
             return await stream_manager.get_or_create_stream(
-                decoded_url, parent_stream_id=parent_id
+                decoded_url,
+                parent_stream_id=parent_id,
+                private_origins=link_origins(decoded_url, guard),
             )
         except ValueError as e:
             raise HTTPException(status_code=400, detail=f"Invalid URL provided: {e}")
@@ -879,6 +899,7 @@ async def create_stream(request: StreamCreateRequest, http_request: Request = No
                 headers=request.headers,
                 strict_live_ts=request.strict_live_ts,
                 use_sticky_session=request.use_sticky_session,
+                private_origins=request.private_origins,
                 enable_silence_detection=request.enable_silence_detection,
                 silence_threshold_db=request.silence_threshold_db,
                 silence_duration=request.silence_duration,
@@ -989,6 +1010,11 @@ async def create_transcode_stream(request: TranscodeCreateRequest):
                 "best" if resolver_name == "streamlink" else "bestvideo+bestaudio/best"
             )
 
+            try:
+                resolver_arguments(resolver_name, resolver_args)
+            except UnsafeProfileError as e:
+                raise HTTPException(status_code=400, detail=str(e))
+
             transcoding_metadata = {
                 "transcoding": "true",
                 "resolver": resolver_name,
@@ -1011,6 +1037,7 @@ async def create_transcode_stream(request: TranscodeCreateRequest):
                 resolver_cookies_path=request.cookies_path,
                 strict_live_ts=request.strict_live_ts,
                 use_sticky_session=request.use_sticky_session,
+                private_origins=request.private_origins,
             )
 
             stream_endpoint = f"/stream/{stream_id}"
@@ -1075,8 +1102,11 @@ async def create_transcode_stream(request: TranscodeCreateRequest):
                 )
 
         # Prepare template variables by merging required vars with user's custom variables
+        # The template is split on spaces once filled in, so a raw space or quote in the URL
+        # would end it and leave the rest as FFmpeg options
+        input_url = re.sub(r"[\s\"']", lambda match: quote(match.group(0)), request.url)
         template_vars = {
-            "input_url": request.url,
+            "input_url": input_url,
             "output_args": "pipe:1",  # Output to stdout for streaming
             "format": request.output_format
             or "mpegts",  # Default to MPEGTS for streaming
@@ -1087,6 +1117,11 @@ async def create_transcode_stream(request: TranscodeCreateRequest):
 
         # Generate FFmpeg args from profile and variables
         ffmpeg_args = profile.render(template_vars)
+        if request.restrict_profile:
+            try:
+                check_ffmpeg_arguments(ffmpeg_args, input_url)
+            except UnsafeProfileError as e:
+                raise HTTPException(status_code=400, detail=str(e))
 
         # Prepare comprehensive metadata including transcoding info
         transcoding_metadata = {
@@ -1110,6 +1145,7 @@ async def create_transcode_stream(request: TranscodeCreateRequest):
             transcode_ffmpeg_args=ffmpeg_args,
             strict_live_ts=request.strict_live_ts,
             use_sticky_session=request.use_sticky_session,
+            private_origins=request.private_origins,
             enable_silence_detection=request.enable_silence_detection,
             silence_threshold_db=request.silence_threshold_db,
             silence_duration=request.silence_duration,
@@ -1379,11 +1415,16 @@ async def get_hls_segment(
     sig: Optional[str] = Query(
         None, description="Signature from the rewritten playlist"
     ),
+    guard: Optional[str] = Query(
+        None, description="Restriction the proxy adds with the signature"
+    ),
 ):
     """Proxy HLS segment for a client"""
     # Only segment URLs this proxy wrote into this stream's playlist may be
     # fetched; the route's stream decides which upstream headers are sent.
-    if not verify_url(url, sig, stream_id=stream_id, role=ROLE_HLS_SEGMENT):
+    if not verify_url(
+        url, sig, stream_id=stream_id, role=ROLE_HLS_SEGMENT, guard=guard
+    ):
         raise HTTPException(status_code=403, detail="Invalid segment signature")
 
     try:
@@ -1442,6 +1483,7 @@ async def get_hls_segment(
                 client_id,
                 segment_url,  # The actual segment URL to fetch
                 range_header,
+                guard=guard,
             )
             return response
         except HTTPException:
@@ -1475,9 +1517,12 @@ async def get_hls_segment_ts(
     sig: Optional[str] = Query(
         None, description="Signature from the rewritten playlist"
     ),
+    guard: Optional[str] = Query(
+        None, description="Restriction the proxy adds with the signature"
+    ),
 ):
     """Proxy HLS segment with .ts extension for better ffplay compatibility"""
-    return await get_hls_segment(stream_id, request, client_id, url, sig)
+    return await get_hls_segment(stream_id, request, client_id, url, sig, guard)
 
 
 @app.get("/hls/{stream_id}/segment.m4s")
@@ -1489,9 +1534,12 @@ async def get_hls_segment_m4s(
     sig: Optional[str] = Query(
         None, description="Signature from the rewritten playlist"
     ),
+    guard: Optional[str] = Query(
+        None, description="Restriction the proxy adds with the signature"
+    ),
 ):
     """Proxy fMP4/CMAF HLS segment (used for HEVC and Apple AVKit playback)."""
-    return await get_hls_segment(stream_id, request, client_id, url, sig)
+    return await get_hls_segment(stream_id, request, client_id, url, sig, guard)
 
 
 @app.get("/hls/{stream_id}/segment.mp4")
@@ -1503,9 +1551,12 @@ async def get_hls_segment_mp4(
     sig: Optional[str] = Query(
         None, description="Signature from the rewritten playlist"
     ),
+    guard: Optional[str] = Query(
+        None, description="Restriction the proxy adds with the signature"
+    ),
 ):
     """Proxy fMP4 HLS init segment (EXT-X-MAP) or .mp4 segment file."""
-    return await get_hls_segment(stream_id, request, client_id, url, sig)
+    return await get_hls_segment(stream_id, request, client_id, url, sig, guard)
 
 
 @app.get("/hls/{stream_id}/key")
@@ -1516,13 +1567,16 @@ async def get_hls_key(
     sig: Optional[str] = Query(
         None, description="Signature from the rewritten playlist"
     ),
+    guard: Optional[str] = Query(
+        None, description="Restriction the proxy adds with the signature"
+    ),
 ):
     """Proxy an HLS content key (EXT-X-KEY / EXT-X-SESSION-KEY URI)."""
     # Key links carry their own signature role, so a segment or playlist
     # signature can't be replayed here (or a key link on those routes).
-    if not verify_url(url, sig, stream_id=stream_id, role=ROLE_HLS_KEY):
+    if not verify_url(url, sig, stream_id=stream_id, role=ROLE_HLS_KEY, guard=guard):
         raise HTTPException(status_code=403, detail="Invalid key signature")
-    return await stream_manager.proxy_hls_key(stream_id, client_id, url)
+    return await stream_manager.proxy_hls_key(stream_id, client_id, url, guard=guard)
 
 
 @app.get("/dash/{stream_id}/manifest.mpd")
@@ -1691,7 +1745,11 @@ async def get_dash_segment_by_base(
         )
 
         return await stream_manager.proxy_dash_segment(
-            stream_id, client_id, segment_url, range_header
+            stream_id,
+            client_id,
+            segment_url,
+            range_header,
+            guard=DashProcessor.base_guard(encoded_base),
         )
     except Exception as e:
         logger.error(f"Error serving DASH segment: {e}")
@@ -1707,11 +1765,14 @@ async def get_dash_file(
     sig: Optional[str] = Query(
         None, description="Signature from the rewritten manifest"
     ),
+    guard: Optional[str] = Query(
+        None, description="Restriction the proxy adds with the signature"
+    ),
 ):
     """Proxy a fully-qualified DASH segment/init URL (SegmentList). This route is
     the direct DASH counterpart of the HLS segment route - identical signature
     (`client_id` + `url` required query params), identical body."""
-    if not verify_url(url, sig, stream_id=stream_id, role=ROLE_DASH_FILE):
+    if not verify_url(url, sig, stream_id=stream_id, role=ROLE_DASH_FILE, guard=guard):
         raise HTTPException(status_code=403, detail="Invalid segment signature")
 
     try:
@@ -1729,7 +1790,7 @@ async def get_dash_file(
         )
 
         return await stream_manager.proxy_dash_segment(
-            stream_id, client_id, segment_url, range_header
+            stream_id, client_id, segment_url, range_header, guard=guard
         )
     except Exception as e:
         logger.error(f"Error serving DASH segment: {e}")
@@ -2053,7 +2114,11 @@ async def head_direct_stream(
 
         try:
             async with stream_manager.http_client.stream(
-                "HEAD", stream_url, headers=headers, follow_redirects=True
+                "HEAD",
+                stream_url,
+                headers=headers,
+                follow_redirects=True,
+                **fetch_options(stream_info),
             ) as response:
                 response.raise_for_status()
 

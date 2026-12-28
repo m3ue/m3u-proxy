@@ -273,6 +273,8 @@ LIVE_CHUNK_TIMEOUT_SECONDS=15.0
 # After media starts, a 5.5s pause on the primary allows a 1s resolver lookup
 # while the original read stays open (requires a chunk timeout above 6.5s).
 # Returning data wins. Already selected backups keep the normal timeout.
+# Setting private_origins (even []) on the input or output disables the
+# early probe: a backup redirect may be refused when opening the stream.
 # Enable only with a resolver that tolerates unused selections: a request
 # may reach the editor even if the primary resumes before the reply.
 LIVE_PRIMARY_STALL_PROBE=false

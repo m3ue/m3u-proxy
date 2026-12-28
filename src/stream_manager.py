@@ -28,6 +28,7 @@ from fastapi.responses import Response, StreamingResponse
 from copy import copy
 from config import settings
 from live_stall import probe_primary
+from network_guard import event_hooks, fetch_options, link_guard
 from redis_config import shares_listener_with_workers
 from ts_overlap import OverlapTrimmer, TRIM_MATCHED, TRIM_NO_MATCH
 from ts_canonicalizer import TSCanonicalizer, TSCanonicalizationError
@@ -152,6 +153,8 @@ class StreamInfo:
     # reverts to, since it need not be in the static list (see _revert_stale_sticky_origin)
     resolved_entry_url: Optional[str] = field(default=None, repr=False)
     headers: Dict[str, str] = field(default_factory=dict)
+    # Origins reachable on private addresses; None = no restriction (see network_guard)
+    private_origins: Optional[List[str]] = None
     # Transcoding configuration
     is_transcoded: bool = False
     # Server-assigned ownership, never hydrated from request metadata.
@@ -227,6 +230,7 @@ class M3U8Processor:
         original_url: Optional[str] = None,
         parent_stream_id: Optional[str] = None,
         stream_id: str = "",
+        private_origins: Optional[List[str]] = None,
     ):
         self.base_url = base_url
         self.client_id = client_id
@@ -235,6 +239,8 @@ class M3U8Processor:
         self.parent_stream_id = parent_stream_id
         # The stream whose route serves the rewritten links; signatures are bound to it
         self.stream_id = stream_id
+        # The stream's restriction, which every link carries
+        self.private_origins = private_origins
 
     def process_playlist(
         self, content: str, base_proxy_url: str, original_base_url: Optional[str] = None
@@ -365,7 +371,12 @@ class M3U8Processor:
         self, route: str, original_url: str, role: str, extra: str = ""
     ) -> str:
         encoded_url = quote(original_url, safe="")
-        signature = sign_url(original_url, stream_id=self.stream_id, role=role)
+        guard = link_guard(original_url, self.private_origins)
+        if guard:
+            extra += f"&guard={guard}"
+        signature = sign_url(
+            original_url, stream_id=self.stream_id, role=role, guard=guard
+        )
         return f"{route}?url={encoded_url}&client_id={self.client_id}{extra}&sig={signature}"
 
 
@@ -392,6 +403,7 @@ class DashProcessor:
         user_agent: Optional[str] = None,
         original_url: Optional[str] = None,
         stream_id: str = "",
+        private_origins: Optional[List[str]] = None,
     ):
         self.base_url = base_url
         self.client_id = client_id
@@ -400,6 +412,8 @@ class DashProcessor:
         self.is_encrypted = False
         # The stream whose route serves the rewritten links; signatures are bound to it
         self.stream_id = stream_id
+        # The stream's restriction, which every link carries
+        self.private_origins = private_origins
 
     @staticmethod
     def encode_base(absolute_base_url: str) -> str:
@@ -413,26 +427,39 @@ class DashProcessor:
         return base64.urlsafe_b64decode(padded.encode()).decode()
 
     @staticmethod
-    def sign_base(absolute_base_url: str, stream_id: str) -> str:
-        """Encode an upstream directory URL plus its signature as one path segment
-        (`{encoded}.{signature}`; '.' never appears in URL-safe base64)."""
+    def sign_base(
+        absolute_base_url: str, stream_id: str, guard: Optional[str] = None
+    ) -> str:
+        """Encode an upstream directory URL plus its signature, and its guard if it has
+        one, as one path segment (`{encoded}.{signature}[.{guard}]`; '.' never appears
+        in URL-safe base64)."""
         encoded = DashProcessor.encode_base(absolute_base_url)
         signature = sign_url(
-            absolute_base_url, stream_id=stream_id, role=ROLE_DASH_BASE
+            absolute_base_url, stream_id=stream_id, role=ROLE_DASH_BASE, guard=guard
         )
-        return f"{encoded}.{signature}"
+        return ".".join(filter(None, (encoded, signature, guard)))
+
+    @staticmethod
+    def base_guard(token: str) -> Optional[str]:
+        """The guard in a token, which verify_base has to accept first."""
+        return ".".join(token.split(".")[2:]) or None
 
     @staticmethod
     def verify_base(token: str, stream_id: str) -> Optional[str]:
         """Reverse of sign_base. Returns the upstream base URL, or None when the
         token is malformed or its signature does not match."""
-        encoded, _, signature = token.partition(".")
+        encoded, _, rest = token.partition(".")
+        signature = rest.partition(".")[0]
         try:
             absolute_base_url = DashProcessor.decode_base(encoded)
         except ValueError:
             return None
         if not verify_url(
-            absolute_base_url, signature, stream_id=stream_id, role=ROLE_DASH_BASE
+            absolute_base_url,
+            signature,
+            stream_id=stream_id,
+            role=ROLE_DASH_BASE,
+            guard=DashProcessor.base_guard(token),
         ):
             return None
         return absolute_base_url
@@ -441,12 +468,14 @@ class DashProcessor:
         # Fully-qualified SegmentList <SegmentURL> entries are explicit URIs the
         # player fetches verbatim - exactly like an HLS segment line - so this
         # is byte-for-byte the HLS rewrite (M3U8Processor._signed_url):
-        # ?url=<encoded>&client_id=<id>&sig=<signature>.
+        # ?url=<encoded>&client_id=<id>[&guard=<guard>]&sig=<signature>.
         encoded_url = quote(absolute_url, safe="")
+        guard = link_guard(absolute_url, self.private_origins)
+        extra = f"&guard={guard}" if guard else ""
         signature = sign_url(
-            absolute_url, stream_id=self.stream_id, role=ROLE_DASH_FILE
+            absolute_url, stream_id=self.stream_id, role=ROLE_DASH_FILE, guard=guard
         )
-        return f"{base_proxy_url}/file?url={encoded_url}&client_id={self.client_id}&sig={signature}"
+        return f"{base_proxy_url}/file?url={encoded_url}&client_id={self.client_id}{extra}&sig={signature}"
 
     def _rewrite_base(self, absolute_base_url: str, base_proxy_url: str) -> str:
         # The ONE place DASH cannot match HLS: SegmentTemplate entries are
@@ -455,7 +484,12 @@ class DashProcessor:
         # string - so client_id cannot ride in the query the way it does on an
         # HLS segment line. It goes in the path instead (a path segment is
         # always preserved), so every resolved segment URL still carries it.
-        return f"{base_proxy_url}/segment/{quote(self.client_id, safe='')}/{self.sign_base(absolute_base_url, self.stream_id)}/"
+        token = self.sign_base(
+            absolute_base_url,
+            self.stream_id,
+            link_guard(absolute_base_url, self.private_origins),
+        )
+        return f"{base_proxy_url}/segment/{quote(self.client_id, safe='')}/{token}/"
 
     def process_manifest(
         self, content: str, base_proxy_url: str, original_base_url: Optional[str] = None
@@ -867,6 +901,7 @@ class StreamManager:
             ),
             follow_redirects=True,
             max_redirects=10,
+            event_hooks=event_hooks(),
             limits=httpx.Limits(
                 max_keepalive_connections=20, max_connections=100, keepalive_expiry=30.0
             ),
@@ -888,6 +923,7 @@ class StreamManager:
             ),
             follow_redirects=True,
             max_redirects=10,
+            event_hooks=event_hooks(),
             limits=httpx.Limits(
                 max_keepalive_connections=10, max_connections=50, keepalive_expiry=30.0
             ),
@@ -1133,6 +1169,7 @@ class StreamManager:
         end_session_on_reconnect: Optional[bool] = None,
         single_recovery_per_exit: Optional[bool] = None,
         identity_salt: Optional[str] = None,
+        private_origins: Optional[List[str]] = None,
     ) -> str:
         """Get or create a stream and return its ID
 
@@ -1158,6 +1195,8 @@ class StreamManager:
             silent_close_retry_window: Override the same-URL retry window (s) on a live silent close (0 = off)
             end_session_on_reconnect: End direct-live HTTP bodies before replacing the upstream (None = ENV)
             single_recovery_per_exit: Skip post-loop reclassification of handled exits (None = ENV)
+            private_origins: Origins reachable on private addresses, all others being refused
+                (None = no restriction)
         """
         # Resolve nullable overrides once. Never change a running stream's policy.
         live_direct = (
@@ -1210,6 +1249,14 @@ class StreamManager:
             stream_id = hashlib.md5(
                 f"{stream_id}|live-recovery|{int(end_session)}|{int(single_recovery)}".encode()
             ).hexdigest()
+
+        parent = self.streams.get(parent_stream_id) if parent_stream_id else None
+        # A parent that is gone leaves the restriction its variant's link carried
+        if parent is not None and parent.private_origins is not None:
+            private_origins = parent.private_origins
+        # Never shared with an owner who may reach private addresses
+        if private_origins is not None:
+            stream_id = hashlib.md5(f"{stream_id}|public-only".encode()).hexdigest()
 
         # Private composition identities must never expose the raw input.
         if identity_salt:
@@ -1296,6 +1343,7 @@ class StreamManager:
                 is_variant_stream=is_variant,
                 metadata=metadata or {},
                 headers=headers or {},
+                private_origins=private_origins,
                 is_transcoded=is_transcoded,
                 transcode_profile=transcode_profile,
                 transcode_ffmpeg_args=transcode_ffmpeg_args or [],
@@ -2155,7 +2203,11 @@ class StreamManager:
                 f"for stream {stream_id} to {active_url}"
             )
             ctx = client_to_use.stream(
-                "GET", active_url, headers=headers, follow_redirects=True
+                "GET",
+                active_url,
+                headers=headers,
+                follow_redirects=True,
+                **fetch_options(stream_info),
             )
             if asyncio.iscoroutine(ctx):
                 ctx = await ctx
@@ -2955,7 +3007,11 @@ class StreamManager:
 
                         # Get the stream context manager
                         stream_context = client_to_use.stream(
-                            "GET", active_url, headers=headers, follow_redirects=True
+                            "GET",
+                            active_url,
+                            headers=headers,
+                            follow_redirects=True,
+                            **fetch_options(stream_info),
                         )
                         # If the client returned a coroutine (test stub), await it to get the context manager
                         if asyncio.iscoroutine(stream_context):
@@ -5375,7 +5431,11 @@ class StreamManager:
 
             # Open new connection to failover URL
             new_response = await client_to_use.stream(
-                "GET", next_url, headers=headers, follow_redirects=True
+                "GET",
+                next_url,
+                headers=headers,
+                follow_redirects=True,
+                **fetch_options(stream_info),
             ).__aenter__()
             new_response.raise_for_status()
 
@@ -5682,6 +5742,7 @@ class StreamManager:
                             final_url,
                             parent_stream_id=parent_id,
                             stream_id=stream_id,
+                            private_origins=stream_info.private_origins,
                         )
                         processed_content = processor.process_playlist(
                             playlist_text, base_proxy_url, base_url
@@ -5728,7 +5789,9 @@ class StreamManager:
                 )
                 headers = {"User-Agent": stream_info.user_agent}
                 headers.update(stream_info.headers)
-                response = await self.http_client.get(current_url, headers=headers)
+                response = await self.http_client.get(
+                    current_url, headers=headers, **fetch_options(stream_info)
+                )
                 response.raise_for_status()
 
                 content = response.text
@@ -5774,6 +5837,7 @@ class StreamManager:
                     final_url,
                     parent_stream_id=parent_id,
                     stream_id=stream_id,
+                    private_origins=stream_info.private_origins,
                 )
                 processed_content = processor.process_playlist(
                     content, base_proxy_url, base_url
@@ -5857,7 +5921,9 @@ class StreamManager:
                 )
                 headers = {"User-Agent": stream_info.user_agent}
                 headers.update(stream_info.headers)
-                response = await self.http_client.get(current_url, headers=headers)
+                response = await self.http_client.get(
+                    current_url, headers=headers, **fetch_options(stream_info)
+                )
                 response.raise_for_status()
 
                 content = response.text
@@ -5888,6 +5954,7 @@ class StreamManager:
                     stream_info.user_agent,
                     final_url,
                     stream_id=stream_id,
+                    private_origins=stream_info.private_origins,
                 )
                 processed_content = processor.process_manifest(
                     content, base_proxy_url, base_url
@@ -5952,6 +6019,7 @@ class StreamManager:
         client_id: str,
         segment_url: str,
         range_header: Optional[str] = None,
+        guard: Optional[str] = None,
     ) -> StreamingResponse:
         """Proxy an individual DASH segment/init-section - direct pass-through with header propagation."""
         logger.info(f"Proxying DASH segment for stream {stream_id}, client {client_id}")
@@ -5974,7 +6042,11 @@ class StreamManager:
                         headers.update(stream_info.headers)
 
                     async with self.http_client.stream(
-                        "GET", segment_url, headers=headers, follow_redirects=True
+                        "GET",
+                        segment_url,
+                        headers=headers,
+                        follow_redirects=True,
+                        **fetch_options(stream_info, segment_url, guard),
                     ) as response:
                         response.raise_for_status()
                         async for chunk in response.aiter_bytes(chunk_size=32768):
@@ -6097,6 +6169,7 @@ class StreamManager:
         client_id: str,
         segment_url: str,
         range_header: Optional[str] = None,
+        guard: Optional[str] = None,
     ) -> StreamingResponse:
         """Proxy individual HLS segment - direct pass-through with automatic failover"""
         logger.info(f"Proxying HLS segment for stream {stream_id}, client {client_id}")
@@ -6141,7 +6214,11 @@ class StreamManager:
                                 bytes_served += len(chunk)
                     else:
                         async with self.http_client.stream(
-                            "GET", segment_url, headers=headers, follow_redirects=True
+                            "GET",
+                            segment_url,
+                            headers=headers,
+                            follow_redirects=True,
+                            **fetch_options(stream_info, segment_url, guard),
                         ) as response:
                             response.raise_for_status()
 
@@ -6230,7 +6307,11 @@ class StreamManager:
         )
 
     async def proxy_hls_key(
-        self, stream_id: str, client_id: str, key_url: str
+        self,
+        stream_id: str,
+        client_id: str,
+        key_url: str,
+        guard: Optional[str] = None,
     ) -> Response:
         """Fetch an HLS content key (EXT-X-KEY / EXT-X-SESSION-KEY) for a player.
 
@@ -6241,7 +6322,7 @@ class StreamManager:
         """
         # Like proxy_hls_segment, a stream this process doesn't hold (a sibling
         # worker on the same port created it) is fetched without its headers.
-        # The signature already ties the URL to that stream.
+        # The signature already ties the URL to that stream, and the guard to its restriction.
         headers = {}
         stream_info = self.streams.get(stream_id)
         if stream_info is not None:
@@ -6250,7 +6331,11 @@ class StreamManager:
         body = bytearray()
         try:
             async with self.http_client.stream(
-                "GET", key_url, headers=headers, follow_redirects=True
+                "GET",
+                key_url,
+                headers=headers,
+                follow_redirects=True,
+                **fetch_options(stream_info, key_url, guard),
             ) as response:
                 if response.status_code >= 400:
                     logger.warning(
@@ -6343,13 +6428,17 @@ class StreamManager:
                 headers = {"User-Agent": stream_info.user_agent}
                 headers.update(stream_info.headers)
                 response = await self.http_client.get(
-                    current_url, headers=headers, timeout=10.0
+                    current_url,
+                    headers=headers,
+                    timeout=10.0,
+                    **fetch_options(stream_info),
                 )
             else:
                 response = await self.http_client.head(
                     current_url,
                     headers=build_source_headers(stream_info, current_url),
                     timeout=10.0,
+                    **fetch_options(stream_info),
                 )
 
             response.raise_for_status()
@@ -6521,6 +6610,10 @@ class StreamManager:
         parent = self.streams.get(info.normalization_parent_id)
         if (
             parent
+            # A guarded backup or redirect can be rejected only when opened.
+            # Keep the primary read until its normal deadline in that case.
+            and info.private_origins is None
+            and parent.private_origins is None
             and parent.normalization_input_id == info.stream_id
             and parent.metadata.get("normalization_encoder") == "vaapi"
         ):

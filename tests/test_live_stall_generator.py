@@ -65,7 +65,7 @@ class LiveStallGenerator(unittest.IsolatedAsyncioTestCase):
                     yield b"R" * 32768
                     return
                 yield b"A" * 32768
-                if case in ("resume", "tight"):
+                if case in ("resume", "tight", "guarded", "guarded_outer"):
                     await sleep(4 if case == "resume" else 0.1)
                     yield b"R" * 32768
                     return
@@ -148,6 +148,10 @@ class LiveStallGenerator(unittest.IsolatedAsyncioTestCase):
             normalization_input_id=sid,
             metadata={"normalization_encoder": "vaapi"},
         )
+        if case == "guarded":
+            info.private_origins = []
+        if case == "guarded_outer":
+            manager.streams["outer"].private_origins = ["http://editor.test"]
         with (
             patch.multiple(
                 sm.settings,
@@ -183,6 +187,8 @@ class LiveStallGenerator(unittest.IsolatedAsyncioTestCase):
                         )
                     expected = {
                         "resume": b"R",
+                        "guarded": b"R",
+                        "guarded_outer": b"R",
                         "tight": b"R",
                         "retry": b"R",
                         "fresh": b"R",
@@ -194,7 +200,7 @@ class LiveStallGenerator(unittest.IsolatedAsyncioTestCase):
                 finally:
                     next_chunk.cancel()
                     await asyncio.gather(next_chunk, return_exceptions=True)
-        if case in ("resume", "tight"):
+        if case in ("resume", "tight", "guarded", "guarded_outer"):
             self.assertEqual(attempts, ["a"])
             self.assertEqual(reasons, [])
             return
@@ -226,6 +232,12 @@ class LiveStallGenerator(unittest.IsolatedAsyncioTestCase):
 
     async def test_no_room_for_lookup(self):
         await asyncio.wait_for(self.exercise("tight"), 4)
+
+    async def test_guarded_input_keeps_primary(self):
+        await asyncio.wait_for(self.exercise("guarded"), 4)
+
+    async def test_guarded_output_keeps_primary(self):
+        await asyncio.wait_for(self.exercise("guarded_outer"), 4)
 
     async def test_eof(self):
         await asyncio.wait_for(self.exercise("eof"), 4)
