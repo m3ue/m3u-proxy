@@ -771,12 +771,16 @@ class ShieldedUpstreamReader:
             self._pending = asyncio.ensure_future(self._read())
             self._pending.add_done_callback(self._consume_result)
         pending = self._pending
+        abandoned = False
         try:
             return await asyncio.shield(pending)
+        except asyncio.CancelledError:
+            # A completed read can still be waiting for delivery when its
+            # caller disconnects. Leave that result for the next consumer.
+            abandoned = not pending.cancelled()
+            raise
         finally:
-            # Keep the read pending only if this caller was cancelled or timed
-            # out before it finished; otherwise the next call starts a new one.
-            if pending.done() and self._pending is pending:
+            if not abandoned and pending.done() and self._pending is pending:
                 self._pending = None
 
 

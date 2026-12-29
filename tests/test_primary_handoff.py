@@ -577,3 +577,65 @@ async def test_primary_hands_off_when_its_task_is_cancelled_mid_read(monkeypatch
 
     assert stream_id in manager._handoff_upstream
     assert not Context.closed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["chunk", "error", "eof"])
+async def test_handoff_keeps_read_completed_just_before_caller_cancellation(outcome):
+    from stream_manager import ShieldedUpstreamReader
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+    reads = []
+
+    class Upstream:
+        async def __anext__(self):
+            reads.append(outcome)
+            if len(reads) > 1:
+                return b"next"
+            started.set()
+            await release.wait()
+            if outcome == "error":
+                raise OSError("read failed")
+            if outcome == "eof":
+                raise StopAsyncIteration
+            return b"first"
+
+    reader = ShieldedUpstreamReader(Upstream())
+    primary = asyncio.create_task(anext(reader))
+    await started.wait()
+    # Queue cancellation after the read wakes, before shield delivers it.
+    release.set()
+    asyncio.get_running_loop().call_soon(primary.cancel)
+    with pytest.raises(asyncio.CancelledError):
+        await primary
+
+    if outcome == "error":
+        with pytest.raises(OSError, match="read failed"):
+            await anext(reader)
+    elif outcome == "eof":
+        with pytest.raises(StopAsyncIteration):
+            await anext(reader)
+    else:
+        assert await anext(reader) == b"first"
+    assert len(reads) == 1
+    assert await anext(reader) == b"next"
+
+
+@pytest.mark.asyncio
+async def test_handoff_does_not_replay_upstream_cancellation():
+    from stream_manager import ShieldedUpstreamReader
+
+    class Upstream:
+        first = True
+
+        async def __anext__(self):
+            if self.first:
+                self.first = False
+                raise asyncio.CancelledError
+            return b"next"
+
+    reader = ShieldedUpstreamReader(Upstream())
+    with pytest.raises(asyncio.CancelledError):
+        await anext(reader)
+    assert await anext(reader) == b"next"
