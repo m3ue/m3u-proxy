@@ -389,8 +389,9 @@ async def test_a_non_http_answer_is_passed_through():
 
 @pytest.mark.asyncio
 async def test_the_guard_goes_when_the_tool_does():
+    # Not FFmpeg, which CI's runners don't have
     process = await start_tool(
-        ["ffmpeg", "-version"], [], stdout=asyncio.subprocess.DEVNULL
+        [str(BIN / "yt-dlp"), "--version"], [], stdout=asyncio.subprocess.DEVNULL
     )
     assert guarded_tools._running
     await process.wait()
