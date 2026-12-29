@@ -3,13 +3,14 @@
 The editor checks the URLs it sends, but the proxy follows redirects and playlists on its
 own, so a public URL could still lead to the local network. A request made for a restricted
 stream carries the origins it may reach regardless (the editor's own), and the client hooks
-here hold every hop to the rule.
+here hold every hop to the rule. The tools that fetch for themselves are held to it by
+guarded_tools.
 """
 
 import asyncio
 import ipaddress
 import socket
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 from urllib.request import getproxies
 
 import httpx
@@ -50,6 +51,31 @@ def ip_is_private(address: str) -> bool:
     return any(ip in network for network in _PRIVATE_NETWORKS)
 
 
+class PrivateAddressError(Exception):
+    """A host that is, or resolves to, a private address."""
+
+
+async def public_addresses(
+    host: str, allow_private: bool = False, family: int = socket.AF_UNSPEC
+) -> List[str]:
+    """The addresses a host resolves to.
+
+    Raises:
+        PrivateAddressError: when any of them is private and `allow_private` is off.
+        OSError: when it doesn't resolve.
+    """
+    try:
+        found = await asyncio.get_running_loop().getaddrinfo(
+            host, None, family=family, type=socket.SOCK_STREAM
+        )
+    except UnicodeError as e:
+        raise OSError(f"Could not resolve {host}") from e
+    addresses = [str(entry[4][0]) for entry in found]
+    if not allow_private and any(ip_is_private(address) for address in addresses):
+        raise PrivateAddressError(f"{host} is on a private address")
+    return addresses
+
+
 def fetch_options(
     stream_info: Any, url: str = "", guard: Optional[str] = None
 ) -> Dict[str, Any]:
@@ -68,6 +94,10 @@ def _origin(url: httpx.URL) -> Tuple[str, str, Optional[int]]:
     return url.scheme, url.host.lower(), port
 
 
+def url_origins(urls: List[str]) -> Set[Tuple[str, str, Optional[int]]]:
+    return {_origin(httpx.URL(url)) for url in urls}
+
+
 def link_guard(url: str, origins: Optional[List[str]]) -> Optional[str]:
     """What a rewritten link says of its stream's restriction, for when it outlives the
     stream or reaches a worker that doesn't hold it. The origins themselves stay out of
@@ -75,7 +105,7 @@ def link_guard(url: str, origins: Optional[List[str]]) -> Optional[str]:
     if origins is None:
         return None
     try:
-        own = _origin(httpx.URL(url)) in {_origin(httpx.URL(o)) for o in origins}
+        own = _origin(httpx.URL(url)) in url_origins(origins)
     except httpx.InvalidURL:
         own = False
     return GUARD_OWN_ORIGIN if own else GUARD_PUBLIC
@@ -96,7 +126,7 @@ def _applies_to(request: httpx.Request) -> bool:
     origins: Optional[List[str]] = request.extensions.get(EXTENSION)
     if origins is None:
         return False
-    return _origin(request.url) not in {_origin(httpx.URL(o)) for o in origins}
+    return _origin(request.url) not in url_origins(origins)
 
 
 def _refuse(request: httpx.Request) -> None:
@@ -111,13 +141,11 @@ async def check_request(request: httpx.Request) -> None:
         return
     host = request.url.host
     try:
-        found = await asyncio.get_running_loop().getaddrinfo(
-            host, None, type=socket.SOCK_STREAM
-        )
-    except (OSError, UnicodeError) as e:
-        raise httpx.ConnectError(f"Could not resolve {host}", request=request) from e
-    if any(ip_is_private(str(entry[4][0])) for entry in found):
+        await public_addresses(host)
+    except PrivateAddressError:
         _refuse(request)
+    except OSError as e:
+        raise httpx.ConnectError(f"Could not resolve {host}", request=request) from e
 
 
 async def check_response(response: httpx.Response) -> None:

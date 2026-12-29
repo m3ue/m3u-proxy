@@ -25,6 +25,7 @@ from models import StreamEvent, EventType, WebhookConfig
 from config import settings, VERSION
 from transcoding import get_profile_manager
 from redis_config import get_redis_config, should_use_pooling
+from guarded_tools import start_tool
 from hwaccel import hw_accel
 from network_guard import fetch_options, link_origins
 from profile_guard import (
@@ -317,8 +318,8 @@ class StreamCreateRequest(BaseModel):
     user_agent: Optional[str] = None
     metadata: Optional[dict] = None
     headers: Optional[Dict[str, str]] = None
-    # Origins reachable on private addresses, all others being refused (None = no
-    # restriction). FFmpeg, yt-dlp and Streamlink fetch for themselves and are not held to it.
+    # Origins reachable on private addresses, all others being refused, redirects and
+    # playlists included (None = no restriction)
     private_origins: Optional[List[str]] = None
     # Enable Strict Live TS Mode for this stream
     strict_live_ts: Optional[bool] = None
@@ -1038,6 +1039,7 @@ async def create_transcode_stream(request: TranscodeCreateRequest):
                 strict_live_ts=request.strict_live_ts,
                 use_sticky_session=request.use_sticky_session,
                 private_origins=request.private_origins,
+                restrict_profile=request.restrict_profile,
             )
 
             stream_endpoint = f"/stream/{stream_id}"
@@ -1146,6 +1148,7 @@ async def create_transcode_stream(request: TranscodeCreateRequest):
             strict_live_ts=request.strict_live_ts,
             use_sticky_session=request.use_sticky_session,
             private_origins=request.private_origins,
+            restrict_profile=request.restrict_profile,
             enable_silence_detection=request.enable_silence_detection,
             silence_threshold_db=request.silence_threshold_db,
             silence_duration=request.silence_duration,
@@ -3004,8 +3007,10 @@ async def ytdlp_metadata(request: YtDlpMetadataRequest):
     cmd.append(request.url)
 
     try:
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
+        # Videos sites publish, so never one on the local network
+        proc = await start_tool(
+            cmd,
+            [],
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
@@ -3306,6 +3311,9 @@ class BroadcastStartRequest(BaseModel):
     # positive = full-file subtitle that the proxy must -ss locally to align
     # with the video's timeline.
     subtitle_seek_seconds: float = 0.0
+    # Origins (scheme, host and port) this broadcast may reach on private addresses, all
+    # others being refused, redirects and playlists included. None = no restriction.
+    private_origins: Optional[List[str]] = None
 
     @field_validator("stream_url")
     @classmethod
@@ -3402,6 +3410,7 @@ async def start_broadcast(
             subtitle_url=request.subtitle_url,
             subtitle_language=request.subtitle_language,
             subtitle_seek_seconds=request.subtitle_seek_seconds,
+            private_origins=request.private_origins,
         )
         status = await broadcast_manager.start_broadcast(config)
         return BroadcastStatusResponse(

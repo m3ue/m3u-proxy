@@ -21,6 +21,7 @@ from typing import Dict, List, Optional, Set
 import httpx
 
 from config import settings
+from guarded_tools import start_tool
 from hls_input import hls_extension_args
 
 logger = logging.getLogger(__name__)
@@ -73,6 +74,9 @@ class BroadcastConfig:
     # Seek offset for the external subtitle input. 0 = server-rebased (Emby
     # startPositionTicks); positive = full-file subtitle needing local -ss.
     subtitle_seek_seconds: float = 0.0
+    # Origins reachable on private addresses, all others being refused (None = no
+    # restriction)
+    private_origins: Optional[List[str]] = None
 
 
 @dataclass
@@ -538,8 +542,11 @@ class NetworkBroadcastProcess:
             cmd = self._build_ffmpeg_command()
             logger.info(f"Restarting broadcast {self.network_id}: {' '.join(cmd)}")
 
-            self.process = await asyncio.create_subprocess_exec(
-                *cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE
+            self.process = await start_tool(
+                cmd,
+                self.config.private_origins,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.PIPE,
             )
 
         return self.process
@@ -586,8 +593,11 @@ class NetworkBroadcastProcess:
             cmd = self._build_ffmpeg_command()
             logger.info(f"Starting broadcast {self.network_id}: {' '.join(cmd)}")
 
-            self.process = await asyncio.create_subprocess_exec(
-                *cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE
+            self.process = await start_tool(
+                cmd,
+                self.config.private_origins,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.PIPE,
             )
 
             # Give the process a brief window to hit either of two known-recoverable
@@ -901,8 +911,11 @@ class NetworkBroadcastProcess:
         self._stall_term_sent_at = None
         cmd = self._build_ffmpeg_command()
         logger.info(f"Restarting DVR capture {self.network_id}: {' '.join(cmd)}")
-        self.process = await asyncio.create_subprocess_exec(
-            *cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE
+        self.process = await start_tool(
+            cmd,
+            self.config.private_origins,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
         )
         if self._stopping:
             # stop() ran while we were spawning; don't leak the new process.

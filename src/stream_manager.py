@@ -149,6 +149,8 @@ class StreamInfo:
     headers: Dict[str, str] = field(default_factory=dict)
     # Origins reachable on private addresses; None = no restriction (see network_guard)
     private_origins: Optional[List[str]] = None
+    # The profile's author isn't trusted, so may not name a proxy on a private address either
+    restrict_profile: bool = False
     # Transcoding configuration
     is_transcoded: bool = False
     # Server-assigned ownership, never hydrated from request metadata.
@@ -1159,6 +1161,7 @@ class StreamManager:
         single_recovery_per_exit: Optional[bool] = None,
         identity_salt: Optional[str] = None,
         private_origins: Optional[List[str]] = None,
+        restrict_profile: bool = False,
     ) -> str:
         """Get or create a stream and return its ID
 
@@ -1186,6 +1189,7 @@ class StreamManager:
             single_recovery_per_exit: Skip post-loop reclassification of handled exits (None = ENV)
             private_origins: Origins reachable on private addresses, all others being refused
                 (None = no restriction)
+            restrict_profile: The profile's author may not name a proxy on a private address
         """
         # Resolve nullable overrides once. Never change a running stream's policy.
         live_direct = (
@@ -1333,6 +1337,7 @@ class StreamManager:
                 metadata=metadata or {},
                 headers=headers or {},
                 private_origins=private_origins,
+                restrict_profile=restrict_profile,
                 is_transcoded=is_transcoded,
                 transcode_profile=transcode_profile,
                 transcode_ffmpeg_args=transcode_ffmpeg_args or [],
@@ -4767,6 +4772,8 @@ class StreamManager:
                             resolver_type=stream_info.resolver_type,
                             resolver_args=stream_info.resolver_args,
                             resolver_cookies_path=stream_info.resolver_cookies_path,
+                            private_origins=stream_info.private_origins,
+                            restrict_profile=stream_info.restrict_profile,
                         )
 
                         # Update the tracked stream key so future failovers can stop the correct process
@@ -5438,6 +5445,8 @@ class StreamManager:
                     stream_id=stream_id,
                     # Reuse existing key if available
                     reuse_stream_key=stream_info.transcode_stream_key,
+                    private_origins=stream_info.private_origins,
+                    restrict_profile=stream_info.restrict_profile,
                 )
                 # Record the stream key for later mapping
                 stream_info.transcode_stream_key = stream_key
