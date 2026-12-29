@@ -13,6 +13,7 @@ import hashlib
 from typing import AsyncIterator, Dict, List, Optional, Tuple, Any
 import logging
 from config import settings
+from guarded_tools import start_tool
 from hls_input import hls_extension_args, is_hls_url
 from profile_guard import resolver_arguments
 import os
@@ -172,6 +173,8 @@ class SharedTranscodingProcess:
         resolver_type: Optional[str] = None,
         resolver_args: Optional[str] = None,
         resolver_cookies_path: Optional[str] = None,
+        private_origins: Optional[List[str]] = None,
+        restrict_profile: bool = False,
     ):
         self.stream_id = stream_id
         self.url = url
@@ -185,6 +188,9 @@ class SharedTranscodingProcess:
         self.resolver_cookies_path = (
             resolver_cookies_path  # path to cookies.txt on proxy host
         )
+        # See StreamInfo.private_origins
+        self.private_origins = private_origins
+        self.restrict_profile = restrict_profile
         # Base directory to create HLS per-stream directories in. If None,
         # the process will fall back to the system tempdir.
         self.hls_base_dir = hls_base_dir
@@ -319,8 +325,10 @@ class SharedTranscodingProcess:
             f"Starting {resolver_binary} process for stream {self.stream_id}: {' '.join(cmd)}"
         )
 
-        self.process = await asyncio.create_subprocess_exec(
-            *cmd,
+        self.process = await start_tool(
+            cmd,
+            self.private_origins,
+            trusted_profile=not self.restrict_profile,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
@@ -482,8 +490,10 @@ class SharedTranscodingProcess:
 
             logger.info(f"FFmpeg command: {' '.join(ffmpeg_cmd)}")
 
-            self.process = await asyncio.create_subprocess_exec(
-                *ffmpeg_cmd,
+            self.process = await start_tool(
+                ffmpeg_cmd,
+                self.private_origins,
+                trusted_profile=not self.restrict_profile,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
@@ -1415,6 +1425,7 @@ class PooledStreamManager:
         metadata: Optional[Dict[str, Any]] = None,
         resolver_type: Optional[str] = None,
         resolver_args: Optional[str] = None,
+        private_origins: Optional[List[str]] = None,
     ) -> str:
         """Generate a consistent key for stream sharing.
 
@@ -1437,6 +1448,9 @@ class PooledStreamManager:
             output_mode = StreamManager._detect_output_mode(ffmpeg_args)
             fingerprint = StreamManager._ffmpeg_args_fingerprint(ffmpeg_args)
             data = f"{url}|{profile}|{output_mode}{fingerprint}"
+        if private_origins is not None:
+            # One that may not reach private addresses never joins one that may
+            data += "|public-only"
         return hashlib.sha256(data.encode()).hexdigest()[:16]
 
     async def get_or_create_shared_stream(
@@ -1453,6 +1467,8 @@ class PooledStreamManager:
         resolver_type: Optional[str] = None,
         resolver_args: Optional[str] = None,
         resolver_cookies_path: Optional[str] = None,
+        private_origins: Optional[List[str]] = None,
+        restrict_profile: bool = False,
     ) -> Tuple[str, SharedTranscodingProcess]:
         """Get existing shared stream or create new one
 
@@ -1469,6 +1485,7 @@ class PooledStreamManager:
             metadata=metadata,
             resolver_type=resolver_type,
             resolver_args=resolver_args,
+            private_origins=private_origins,
         )
 
         # Track the stream_id -> stream_key mapping for event emission
@@ -1494,6 +1511,8 @@ class PooledStreamManager:
                     resolver_type=resolver_type,
                     resolver_args=resolver_args,
                     resolver_cookies_path=resolver_cookies_path,
+                    private_origins=private_origins,
+                    restrict_profile=restrict_profile,
                 )
             except BaseException:
                 # No local producer (another worker has it, or the start
@@ -1528,6 +1547,8 @@ class PooledStreamManager:
         resolver_type: Optional[str],
         resolver_args: Optional[str],
         resolver_cookies_path: Optional[str],
+        private_origins: Optional[List[str]],
+        restrict_profile: bool,
     ) -> Tuple[str, SharedTranscodingProcess]:
         # First check if we have it locally
         if stream_key in self.shared_processes:
@@ -1608,6 +1629,8 @@ class PooledStreamManager:
             resolver_type=resolver_type,
             resolver_args=resolver_args,
             resolver_cookies_path=resolver_cookies_path,
+            private_origins=private_origins,
+            restrict_profile=restrict_profile,
         )
         process.redis_claim = claim
 
