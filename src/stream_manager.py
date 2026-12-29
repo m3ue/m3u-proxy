@@ -22,6 +22,7 @@ from typing import Any, AsyncGenerator, Callable, Dict, List, Optional, Set
 from urllib.parse import urlparse, urljoin, quote
 from datetime import datetime, timezone, timedelta
 from dataclasses import dataclass, field
+from anyio import CancelScope
 from fastapi import HTTPException
 from fastapi.responses import Response, StreamingResponse
 
@@ -45,6 +46,64 @@ logger = logging.getLogger(__name__)
 
 class _DirectGenerationEnded(Exception):
     """Internal control flow: stale readers must run ordinary final cleanup."""
+
+
+class _InvalidVODPartial(Exception):
+    """An unsolicited VOD 206 cannot finish as a full response."""
+
+
+def _full_vod_partial_length(headers: httpx.Headers) -> int:
+    ranges = headers.get_list("content-range")
+    lengths = headers.get_list("content-length")
+    encodings = [
+        value.strip(" \t").lower() for value in headers.get_list("content-encoding")
+    ]
+    types = headers.get_list("content-type")
+    media_type = types[0].partition(";")[0].strip(" \t").lower() if types else ""
+    if (
+        len(ranges) != 1
+        or len(lengths) != 1
+        or "transfer-encoding" in headers
+        or encodings not in ([], ["identity"])
+        or len(types) > 1
+        or "," in media_type
+        or media_type.startswith("multipart/")
+    ):
+        raise _InvalidVODPartial("Ambiguous upstream framing")
+
+    content_range = re.fullmatch(
+        r"bytes 0+-([0-9]+)/([0-9]+)", ranges[0].strip(" \t"), re.IGNORECASE | re.ASCII
+    )
+    length = lengths[0].strip(" \t")
+    if not content_range or not re.fullmatch(r"[0-9]+", length):
+        raise _InvalidVODPartial("Invalid upstream range or length")
+    try:
+        end, total = map(int, content_range.groups())
+        declared_length = int(length)
+    except ValueError:
+        raise _InvalidVODPartial("Invalid upstream range or length") from None
+    if total <= 0 or end != total - 1 or declared_length != total:
+        raise _InvalidVODPartial(
+            "Upstream range does not cover the whole representation"
+        )
+    return total
+
+
+async def _verified_vod_partial_body(chunks, length: int):
+    remaining = length
+    last_chunk = b""
+    async for chunk in chunks:
+        remaining -= len(chunk)
+        if remaining < 0:
+            raise _InvalidVODPartial("Upstream body exceeded Content-Length")
+        if remaining == 0:
+            # Do not let the client reach Content-Length before the origin ends cleanly.
+            last_chunk = chunk
+        else:
+            yield chunk
+    if remaining:
+        raise _InvalidVODPartial("Upstream body ended before Content-Length")
+    yield last_chunk
 
 
 @dataclass
@@ -2687,6 +2746,8 @@ class StreamManager:
         provider_status_code = None
         provider_content_range = None
         provider_content_length = None
+        unsolicited_vod_206 = False
+        prefetching = True
 
         # Parse Range start byte (needed for VOD upstream reconnection)
         range_start = 0
@@ -2697,7 +2758,7 @@ class StreamManager:
 
         async def generate():
             """Generator that directly proxies bytes from provider to client with failover support"""
-            nonlocal generation
+            nonlocal generation, unsolicited_vod_206
             nonlocal \
                 provider_status_code, \
                 provider_content_range, \
@@ -2968,9 +3029,23 @@ class StreamManager:
                         # IMPORTANT: Async iterators can only be consumed once! We must use the same
                         # iterator for both pre-buffering and main streaming. The pre-buffer phase yields
                         # chunks directly (no storage), then breaks to let the main loop continue seamlessly.
-                        stream_iterator = ShieldedUpstreamReader(
-                            response.aiter_bytes(chunk_size=32768)
+                        chunks = response.aiter_bytes(chunk_size=32768)
+                        # A configured source Range is not a client request for partial content.
+                        unsolicited_vod_206 = (
+                            stream_info.is_vod
+                            and response.status_code == 206
+                            and not range_header
                         )
+                        if unsolicited_vod_206:
+                            if bytes_served:
+                                raise _InvalidVODPartial(
+                                    "Unsolicited range during reconnect"
+                                )
+                            length = _full_vod_partial_length(response.headers)
+                            provider_content_length = str(length)
+                            stream_iterator = _verified_vod_partial_body(chunks, length)
+                        else:
+                            stream_iterator = ShieldedUpstreamReader(chunks)
 
                         # Initialize last_chunk_time for circuit breaker tracking
                         last_chunk_time = asyncio.get_event_loop().time()
@@ -3116,6 +3191,8 @@ class StreamManager:
                                             timeout=chunk_timeout,
                                         )
                                     except asyncio.TimeoutError:
+                                        if unsolicited_vod_206:
+                                            raise
                                         # No data received within chunk timeout
                                         if generation != stream_info.direct_generation:
                                             raise _DirectGenerationEnded
@@ -3286,7 +3363,20 @@ class StreamManager:
                                 else:
                                     chunk = await stream_iterator.__anext__()
                             except StopAsyncIteration:
+                                if unsolicited_vod_206:
+                                    natural_vod_completion = (
+                                        not cancel_event.is_set()
+                                        and generation == stream_info.direct_generation
+                                    )
                                 break
+                            except _InvalidVODPartial:
+                                raise
+                            except Exception as exc:
+                                if unsolicited_vod_206:
+                                    raise _InvalidVODPartial(
+                                        "Upstream body read failed"
+                                    ) from exc
+                                raise
                             # Update last chunk time
                             if generation != stream_info.direct_generation:
                                 raise _DirectGenerationEnded
@@ -3301,6 +3391,8 @@ class StreamManager:
 
                             # Check for failover event
                             if stream_info.failover_event.is_set():
+                                if unsolicited_vod_206:
+                                    break
                                 stream_info.failover_event.clear()  # Clear immediately to prevent infinite loop
                                 logger.info(
                                     f"Failover detected for stream {stream_id}, reconnecting client {client_id}"
@@ -3615,11 +3707,11 @@ class StreamManager:
                                     f"Client {client_id}: {chunk_count} chunks, {bytes_served:,} bytes served"
                                 )
 
-                        # If streaming was cancelled externally, skip failover and
-                        # go straight to post-loop cleanup so subscribers are
-                        # signaled and the client is cleaned up promptly.
+                        # A normalized VOD 206 cannot be stitched to another response.
+                        # Cancelled or stale readers also go straight to cleanup.
                         if (
-                            cancel_event.is_set()
+                            unsolicited_vod_206
+                            or cancel_event.is_set()
                             or generation != stream_info.direct_generation
                         ):
                             break
@@ -3934,6 +4026,10 @@ class StreamManager:
                         return  # Exit the generator cleanly
 
                     except _DirectGenerationEnded:
+                        break
+
+                    except _InvalidVODPartial as exc:
+                        logger.warning("Rejecting unsolicited VOD 206: %s", exc)
                         break
 
                     except httpx.ReadError as e:
@@ -4307,7 +4403,10 @@ class StreamManager:
 
                     except Exception as e:
                         # Log with more detail for debugging
-                        if generation != stream_info.direct_generation:
+                        if (
+                            unsolicited_vod_206
+                            or generation != stream_info.direct_generation
+                        ):
                             break
                         error_str = str(e) if str(e) else f"<empty {type(e).__name__}>"
                         logger.warning(
@@ -4470,7 +4569,21 @@ class StreamManager:
                             stream_context = None
                         elif stream_context is not None:
                             try:
-                                await stream_context.__aexit__(None, None, None)
+                                if unsolicited_vod_206 and prefetching:
+                                    # Do not interrupt an in-progress origin close.
+                                    close_task = asyncio.create_task(
+                                        stream_context.__aexit__(None, None, None)
+                                    )
+                                    try:
+                                        await asyncio.shield(close_task)
+                                    except asyncio.CancelledError:
+                                        with CancelScope(shield=True):
+                                            await asyncio.gather(
+                                                close_task, return_exceptions=True
+                                            )
+                                        raise
+                                else:
+                                    await stream_context.__aexit__(None, None, None)
                                 logger.info(
                                     f"Provider connection closed for client {client_id}"
                                 )
@@ -4524,6 +4637,8 @@ class StreamManager:
                 else:
                     # Cleanup client - pass connection_id to prevent race conditions
                     await self.cleanup_client(client_id, connection_id)
+                if unsolicited_vod_206 and not natural_vod_completion:
+                    raise _InvalidVODPartial("Incomplete unsolicited VOD 206")
             finally:
                 # Safety net: signal subscribers no matter how the generator
                 # exits (GC, GeneratorExit, exception).  This is idempotent —
@@ -4577,6 +4692,16 @@ class StreamManager:
         # This is necessary to determine if we should return 206 or 200
         try:
             first_chunk = await gen.__anext__()
+        except asyncio.CancelledError:
+            if unsolicited_vod_206:
+                # The API disconnect monitor is not installed until prefetch returns.
+                with CancelScope(shield=True):
+                    await self.cleanup_client(client_id, connection_id)
+            raise
+        except _InvalidVODPartial as exc:
+            raise HTTPException(
+                status_code=502, detail="Invalid upstream VOD response"
+            ) from exc
         except StopAsyncIteration:
             if provider_status_code == 416:
                 if provider_content_range:
@@ -4591,6 +4716,7 @@ class StreamManager:
             # Empty stream
             return StreamingResponse(iter([]), media_type=content_type, headers=headers)
 
+        prefetching = False
         # Now we have provider_status_code, provider_content_range, provider_content_length
         # Determine proper response status and headers
         status_code = 200
@@ -4629,9 +4755,8 @@ class StreamManager:
                 async for chunk in gen:
                     yield chunk
             finally:
-                if qsv_owned_input:
-                    # Adapter rejection can happen on the prefetched first chunk.
-                    # Closing only this wrapper leaves the provider generator open.
+                if qsv_owned_input or unsolicited_vod_206:
+                    # Closing only this wrapper leaves the prefetched provider generator open.
                     await gen.aclose()
 
         # Only live streams are shared. QSV inputs are read by FFmpeg and fence their
